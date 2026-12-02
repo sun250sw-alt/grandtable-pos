@@ -323,6 +323,13 @@
     }
     function StockUsagePanel({ orders, stock, recipes, menu, period }) {
         const [sel, setSel] = useState(null);
+        const [open, setOpen] = useState({});
+        const lsGet = (k, d) => { try { const v = localStorage.getItem(k); return v == null ? d : v; } catch (e) { return d; } };
+        const lsSet = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
+        const [cardOpen, setCardOpen] = useState(lsGet("su_open", "0") === "1");
+        const [groupBy, setGroupBy] = useState(lsGet("su_group", "type"));
+        const [sortBy, setSortBy] = useState(lsGet("su_sort", "az"));
+        const [shut, setShut] = useState({});
         const { use, first } = useMemo(() => stockUsageByDay(orders, stock, recipes, menu), [orders, stock, recipes, menu]);
         const byId = {}; stock.forEach(r => { byId[r.ItemID] = { ...r, Category: r.Category || "raw" }; });
         const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
@@ -360,13 +367,18 @@
             const used = sumRange(i.ItemID, from, n), prev = sumRange(i.ItemID, pFrom, pN), p = predict(i.ItemID), qty = parseFloat(i.Quantity) || 0;
             const perDay = p.daily != null ? p.daily : null, lasts = perDay > 0 ? qty / perDay : null;
             return { i, used, prev, p, qty, lasts, ci: window.POS_COST.costInfo(byId[i.ItemID], byId) };
-        }).sort((a, b) => ((b.p.wk || 0) / Math.max(1, parseFloat(b.qty) || 1)) - ((a.p.wk || 0) / Math.max(1, parseFloat(a.qty) || 1)) || b.used - a.used);
+        }).sort((a, b) => sortBy === "urgent" ? (((b.p.wk || 0) / Math.max(1, parseFloat(b.qty) || 1)) - ((a.p.wk || 0) / Math.max(1, parseFloat(a.qty) || 1)) || b.used - a.used) : String(a.i.Name).localeCompare(String(b.i.Name), undefined, { sensitivity: "base" }));
         const fq = (x) => x == null ? "—" : x >= 100 ? Math.round(x).toLocaleString() : x >= 10 ? (Math.round(x * 10) / 10).toString() : (Math.round(x * 100) / 100).toString();
+        const TYPE_NAME = { raw: "🥬 Raw ingredients", mix: "🥣 Pre-mixes", direct: "🥤 Ready-to-sell items" };
+        const gName = (r) => groupBy === "supplier" ? (String(r.i.Supplier || "").trim() || "No supplier") : groupBy === "type" ? (TYPE_NAME[r.i.Category || "raw"] || "Other") : "";
+        const groups = []; rows.forEach(r => { const n = gName(r); let g = groups.find(x => x.n === n); if (!g) groups.push(g = { n, rows: [] }); g.rows.push(r); });
+        if (groupBy !== "none") groups.sort((a, b) => groupBy === "type" ? Object.values(TYPE_NAME).indexOf(a.n) - Object.values(TYPE_NAME).indexOf(b.n) : a.n.localeCompare(b.n, undefined, { sensitivity: "base" }));
+        const shortCount = rows.filter(r => r.p.tom != null && r.qty < r.p.tom).length;
         const costUsed = rows.reduce((a, r) => a + r.used * (r.ci.cost || 0), 0);
         const card = { background: "white", borderRadius: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", padding: 20, marginBottom: 20 };
         const th = { textAlign: "right", padding: "8px 8px", fontSize: 12, color: "#666", fontWeight: 700, borderBottom: "2px solid #eee", whiteSpace: "nowrap" }, td = { textAlign: "right", padding: "9px 8px", fontSize: 14, borderBottom: "1px solid #f0f0f0", whiteSpace: "nowrap" };
         const wd = tomorrow.toLocaleDateString("en-GB", { weekday: "long" });
-        const [open, setOpen] = useState({});
+        const un = (r) => <span style={{ color: "#999", fontWeight: 400, fontSize: 11, marginLeft: 3 }}>{r.i.Unit}</span>;
         const mul = (x, k) => x == null ? null : x * k;
         const kidsOf = (r) => {
             if ((r.i.Category || "raw") !== "mix") return [];
@@ -383,18 +395,40 @@
                 <tr key={key} onClick={() => level === 0 && setSel(sel === r.i.ItemID ? null : r.i.ItemID)} style={{ cursor: level === 0 ? "pointer" : "default", background: level ? "#fafbff" : sel === r.i.ItemID ? "#f3f4ff" : "transparent" }}>
                     <td style={{ ...td, textAlign: "left", fontWeight: level ? 500 : 600, paddingLeft: 8 + level * 22 }}>
                         {kids.length > 0 ? <span title={isOpen ? "Hide ingredients" : "Show ingredients"} onClick={(e) => { e.stopPropagation(); setOpen({ ...open, [key]: !isOpen }); }} style={{ display: "inline-block", width: 20, marginRight: 4, cursor: "pointer", color: "#667eea", fontSize: 13 }}>{isOpen ? "▼" : "▶"}</span> : <span style={{ display: "inline-block", width: 24 }} />}
-                        {level ? "↳ " : ""}{r.i.Name} <span style={{ color: "#999", fontWeight: 400, fontSize: 12 }}>({r.i.Unit})</span>
+                        {level ? "↳ " : ""}{r.i.Name}
                         {(r.i.Category || "") === "mix" && !level && <span style={{ marginLeft: 6, fontSize: 10, background: "#eef0fb", color: "#667eea", borderRadius: 8, padding: "1px 6px", fontWeight: 700 }}>PRE-MIX</span>}
                     </td>
-                    <td style={td}><b>{fq(r.used)}</b></td>
+                    <td style={td}><b>{fq(r.used)}</b>{un(r)}</td>
                     <td style={{ ...td, color: d == null ? "#999" : d > 0 ? "#e67e22" : "#27ae60", fontSize: 12 }}>{d == null ? "—" : (d > 0 ? "▲ " : d < 0 ? "▼ " : "") + Math.abs(d) + "%"}</td>
-                    <td style={td}>{fq(r.p.tom)}</td><td style={td}>{fq(r.p.wk)}</td><td style={td}>{fq(r.p.mo)}</td>
-                    <td style={{ ...td, fontWeight: 700, color: risk === "short" ? "#c0392b" : "inherit" }}>{fq(r.qty)}</td>
+                    <td style={td}>{fq(r.p.tom)}{un(r)}</td><td style={td}>{fq(r.p.wk)}{un(r)}</td><td style={td}>{fq(r.p.mo)}{un(r)}</td>
+                    <td style={{ ...td, fontWeight: 700, color: risk === "short" ? "#c0392b" : "inherit" }}>{fq(r.qty)}{un(r)}</td>
                     <td style={{ ...td, fontWeight: 700, color: risk === "short" ? "#c0392b" : risk === "soon" ? "#e67e22" : "#27ae60" }}>{risk === "short" ? "⚠ short for tomorrow" : r.lasts == null ? "—" : r.lasts >= 60 ? "60+ days" : "~" + Math.max(0, Math.floor(r.lasts)) + " day" + (Math.floor(r.lasts) === 1 ? "" : "s")}</td>
                 </tr>
             )];
             if (isOpen && level < 4) kids.forEach(k => out.push(...renderRow(k, level + 1, key + ">" + k.i.ItemID)));
             return out;
+        };
+        const printList = (h) => {
+            const hn = { tom: "tomorrow (" + wd + ")", wk: "the next 7 days", mo: "next month" }[h];
+            const need = {}, add = (it, q) => { if (q > 0) need[it.ItemID] = { i: it, q: (need[it.ItemID] ? need[it.ItemID].q : 0) + q }; };
+            rows.forEach(r => { const q = r.p[h]; if (q) add(byId[r.i.ItemID] || r.i, q); });
+            const expand = (it, q, depth) => {              // a pre-mix that is not fully in stock → its raw ingredients are needed to make the shortfall
+                if ((it.Category || "raw") !== "mix" || depth > 4) return;
+                const mk = Math.max(0, q - (parseFloat(it.Quantity) || 0)); if (mk <= 0) return;
+                window.POS_COST.batchNeeds(it, mk, byId).forEach(({ item, qty }) => { add(byId[item.ItemID] || item, qty); expand(byId[item.ItemID] || item, qty, depth + 1); });
+            };
+            Object.values(need).filter(x => (x.i.Category || "raw") === "mix").forEach(x => expand(x.i, x.q, 0));
+            const list = Object.values(need).map(x => { const have = parseFloat(x.i.Quantity) || 0, short = Math.max(0, x.q - have); return { ...x, have, short, buy: short > 0 ? Math.ceil(short * 10) / 10 : 0 }; });
+            const typeOrder = ["raw", "mix", "direct"], tn = { raw: "Raw ingredients — buy", mix: "Pre-mixes — make", direct: "Ready-to-sell items — buy" };
+            const esc = (t) => String(t == null ? "" : t).replace(/[&<>]/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" }[c]));
+            const sect = typeOrder.map(t => {
+                const L = list.filter(x => (x.i.Category || "raw") === t).sort((a, b) => String(a.i.Name).localeCompare(String(b.i.Name), undefined, { sensitivity: "base" })); if (!L.length) return "";
+                return "<h2>" + tn[t] + "</h2><table><tr><th></th><th>Item</th><th>Needed</th><th>In stock</th><th>" + (t === "mix" ? "To make" : "To buy") + "</th>" + (t === "mix" ? "" : "<th>Supplier</th>") + "</tr>" +
+                    L.map(x => "<tr class='" + (x.short > 0 ? "need" : "ok") + "'><td>☐</td><td>" + esc(x.i.Name) + "</td><td>" + fq(x.q) + " " + esc(x.i.Unit) + "</td><td>" + fq(x.have) + " " + esc(x.i.Unit) + "</td><td><b>" + (x.short > 0 ? fq(x.buy) + " " + esc(x.i.Unit) : "enough") + "</b></td>" + (t === "mix" ? "" : "<td>" + esc(x.i.Supplier || "") + "</td>") + "</tr>").join("") + "</table>";
+            }).join("");
+            const w = window.open("", "_blank"); if (!w) { alert("Allow pop-ups to print the stock list."); return; }
+            w.document.write("<!doctype html><html><head><meta charset='utf-8'><title>Stock to prepare</title><style>body{font-family:Arial,sans-serif;padding:24px;color:#111}h1{font-size:20px;margin:0 0 2px}h2{font-size:15px;margin:20px 0 6px}p{margin:0;color:#555;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid #ccc;padding:6px 8px;text-align:left}th{background:#f1f1f1}tr.ok td{color:#888}td:first-child{width:24px;font-size:16px}@media print{button{display:none}}</style></head><body><button onclick='window.print()' style='float:right;padding:8px 16px'>🖨️ Print</button><h1>Stock to prepare for " + hn + "</h1><p>Printed " + new Date().toLocaleString("en-GB") + " · based on past usage · \"Needed\" is the forecast, \"To buy / make\" is what is missing from current stock.</p>" + (sect || "<p style='margin-top:20px'>Nothing to prepare yet — no usage history.</p>") + "</body></html>");
+            w.document.close(); setTimeout(() => { try { w.focus(); w.print(); } catch (e) {} }, 400);
         };
         const selRow = rows.find(r => r.i.ItemID === sel);
         const chart = selRow && (() => {
@@ -411,9 +445,18 @@
         })();
         return (
             <div style={card}>
-                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 4 }}>
-                    <div style={{ fontSize: 16, fontWeight: 700 }}>📦 Stock usage & forecast</div>
-                    <div style={{ fontSize: 13, color: "#666" }}>Used {label}: <b>{rows.length ? "≈ " + Math.round(costUsed).toLocaleString() + " in ingredient cost" : "—"}</b></div>
+                <div onClick={() => { const v = !cardOpen; setCardOpen(v); lsSet("su_open", v ? "1" : "0"); }} title={cardOpen ? "Hide details" : "Show details"} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 8, marginBottom: cardOpen ? 4 : 0, cursor: "pointer", userSelect: "none" }}>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}><span style={{ color: "#667eea", display: "inline-block", width: 22, fontSize: 14 }}>{cardOpen ? "▼" : "▶"}</span>📦 Stock usage & forecast</div>
+                    <div style={{ fontSize: 13, color: "#666" }}>{rows.length} item{rows.length === 1 ? "" : "s"} · Used {label}: <b>{rows.length ? "≈ " + Math.round(costUsed).toLocaleString() + " in ingredient cost" : "—"}</b>{shortCount > 0 && <b style={{ color: "#c0392b", marginLeft: 10 }}>⚠ {shortCount} short for tomorrow</b>}</div>
+                </div>
+                {cardOpen && <>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", margin: "8px 0 8px", fontSize: 13 }}>
+                    <label>Group by <select value={groupBy} onChange={e => { setGroupBy(e.target.value); lsSet("su_group", e.target.value); }} style={{ marginLeft: 4, padding: "4px 8px", borderRadius: 6, border: "1px solid #ddd" }}><option value="type">Type (raw / pre-mix / ready)</option><option value="supplier">Supplier</option><option value="none">No grouping</option></select></label>
+                    <label>Sort <select value={sortBy} onChange={e => { setSortBy(e.target.value); lsSet("su_sort", e.target.value); }} style={{ marginLeft: 4, padding: "4px 8px", borderRadius: 6, border: "1px solid #ddd" }}><option value="az">A → Z</option><option value="urgent">Running out first</option></select></label>
+                    <span style={{ marginLeft: "auto", display: "flex", gap: 6, alignItems: "center" }}>
+                        <span style={{ color: "#666" }}>🖨️ Print stock list for</span>
+                        {[["tom", "Tomorrow"], ["wk", "Next 7 days"], ["mo", "Next month"]].map(([h, l]) => <button key={h} onClick={() => printList(h)} style={{ padding: "6px 12px", border: "1px solid #667eea", background: "white", color: "#667eea", borderRadius: 16, fontWeight: 700, fontSize: 12, cursor: "pointer" }}>{l}</button>)}
+                    </span>
                 </div>
                 <div style={{ fontSize: 12, color: "#888", marginBottom: 12 }}>Worked out from the dishes sold × their recipes. Forecast: tomorrow = the last {sameDays.length || 0} {wd}{sameDays.length === 1 ? "" : "s"}; next week = the last 4 weeks; next month = the last {months.length || "few"} month{months.length === 1 ? "" : "s"}. Tap a row for its chart.</div>
                 {rows.length === 0 ? <div style={{ color: "#999", padding: "26px 0", textAlign: "center" }}>No stock usage yet — link dish recipes (or a stock item on drinks) in Menu Management and make some sales.</div> : (
@@ -421,13 +464,21 @@
                         <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
                             <thead><tr><th style={{ ...th, textAlign: "left" }}>Item</th><th style={th}>Used {label}</th><th style={th}>vs {prevLabel}</th><th style={th}>Tomorrow</th><th style={th}>Next 7 days</th><th style={th}>Next month</th><th style={th}>In stock</th><th style={th}>Lasts</th></tr></thead>
                             <tbody>
-                                {rows.flatMap(r => renderRow(r, 0, r.i.ItemID))}
+                                {groups.flatMap(g => {
+                                    const hdr = groupBy === "none" ? [] : [(
+                                        <tr key={"g:" + g.n} onClick={() => setShut({ ...shut, [g.n]: !shut[g.n] })} style={{ cursor: "pointer", background: "#f1f3fb" }}>
+                                            <td colSpan={8} style={{ ...td, textAlign: "left", fontWeight: 800, color: "#444", borderBottom: "1px solid #e3e6f5" }}><span style={{ color: "#667eea", display: "inline-block", width: 20 }}>{shut[g.n] ? "▶" : "▼"}</span>{g.n} <span style={{ color: "#999", fontWeight: 500, fontSize: 12 }}>· {g.rows.length} item{g.rows.length === 1 ? "" : "s"}</span></td>
+                                        </tr>
+                                    )];
+                                    return shut[g.n] ? hdr : hdr.concat(g.rows.flatMap(r => renderRow(r, 0, r.i.ItemID)));
+                                })}
                             </tbody>
                         </table>
                     </div>
                 )}
                 {chart}
                 {rows.length > 0 && v28 < 14 && <div style={{ marginTop: 10, fontSize: 12, color: "#e67e22" }}>ℹ️ Only {first ? Math.max(1, Math.round((today - new Date(first)) / 86400000)) : 0} day(s) of sales history so far — forecasts get more accurate as the history grows.</div>}
+                </>}
             </div>
         );
     }
