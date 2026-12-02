@@ -239,7 +239,7 @@
 <body>
 <div id="root"></div>
 <script type="text/babel">
-    const { useState, useEffect, useRef } = React;
+    const { useState, useEffect, useRef, useMemo } = React;
 
     const RECIPE_DATA = {
       "Burger Deluxe": {
@@ -287,6 +287,150 @@
     ];
 
 
+
+    // ── Stock usage: what the shop actually used (from sold dishes × recipes), and a forecast built from the same days/weeks/months in the past ──
+    function stockUsageByDay(orders, inventory, recipes, menu) {
+        const C = window.POS_COST, byId = {}; inventory.forEach(r => { byId[r.ItemID] = r; });
+        const recBy = {}; recipes.forEach(r => { if (r.DishName) { let a = []; try { a = typeof r.Ingredients === "string" ? JSON.parse(r.Ingredients || "[]") : r.Ingredients; } catch (e) {} recBy[String(r.DishName).toLowerCase()] = Array.isArray(a) ? a : []; } });
+        const menuBy = {}; menu.forEach(m => { if (m.Name) menuBy[String(m.Name).toLowerCase()] = m; });
+        const use = {}; let first = null;
+        const put = (id, day, n) => { if (!id || !(n > 0)) return; const u = use[id] || (use[id] = {}); u[day] = (u[day] || 0) + n; };
+        orders.forEach(o => {
+            const st = String(o.Status || "").toLowerCase(); if (DEAD_ST.includes(st)) return;
+            const t = new Date(o.OrderTime); if (!isFinite(t.getTime())) return;
+            const day = dkey(t); if (!first || day < first) first = day;
+            let items = []; try { items = typeof o.Items === "string" ? JSON.parse(o.Items) : o.Items; } catch (e) {}
+            (Array.isArray(items) ? items : []).forEach(it => {
+                if (!it || it.isDeal) return;
+                const name = String(it.name || it.Name || "").toLowerCase(); if (!name) return;
+                const qty = parseInt(it.qty || it.quantity, 10) || 1;
+                const ings = recBy[name] || [];
+                if (ings.length) {
+                    ings.forEach(ing => {
+                        if (!ing || (!ing.name && !ing.itemId)) return;
+                        let v = ing.itemId && byId[ing.itemId];
+                        if (v) { const n = C.convert(parseFloat(ing.qty) || 0, ing.unit || v.Unit, v.Unit); put(v.ItemID, day, (n == null ? (parseFloat(ing.qty) || 0) : n) * qty); return; }
+                        const ingN = String(ing.name || "").toLowerCase();
+                        v = inventory.find(x => { const n = String(x.Name || "").toLowerCase(); return n && (ingN.includes(n) || n.includes(ingN)); }); if (!v) return;
+                        const m = String(ing.amount || "1").trim().match(/^([\d.]+)\s*([a-zA-Z]*)/), num = m ? parseFloat(m[1]) : 1, unit = m ? m[2] : "";
+                        if (!unit) { put(v.ItemID, day, num * qty); return; }
+                        const n = C.convert(num, unit, v.Unit); if (n != null) put(v.ItemID, day, n * qty);
+                    });
+                } else { const mi = menuBy[name]; if (mi && mi.StockItemID && byId[mi.StockItemID]) put(mi.StockItemID, day, qty); }
+            });
+        });
+        return { use, first };
+    }
+    function StockUsagePanel({ orders, stock, recipes, menu, period }) {
+        const [sel, setSel] = useState(null);
+        const { use, first } = useMemo(() => stockUsageByDay(orders, stock, recipes, menu), [orders, stock, recipes, menu]);
+        const byId = {}; stock.forEach(r => { byId[r.ItemID] = { ...r, Category: r.Category || "raw" }; });
+        const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
+        const today = new Date(); today.setHours(0, 0, 0, 0);
+        const val = (id, d) => (use[id] && use[id][dkey(d)]) || 0;
+        const valid = (d) => first && dkey(d) >= first;                       // days before the first order ever are "no history", not "zero usage"
+        const sumRange = (id, from, n) => { let s = 0; for (let i = 0; i < n; i++) s += val(id, addDays(from, i)); return s; };
+        const validCount = (from, n) => { let c = 0; for (let i = 0; i < n; i++) if (valid(addDays(from, i))) c++; return c; };
+
+        // selected period (calendar) + the one before it
+        let from = new Date(today), n = 1, pFrom = addDays(today, -1);
+        if (period === "week") { from = addDays(today, -((today.getDay() + 6) % 7)); n = 7; pFrom = addDays(from, -7); }
+        else if (period === "month") { from = new Date(today.getFullYear(), today.getMonth(), 1); n = new Date(today.getFullYear(), today.getMonth() + 1, 0).getDate(); pFrom = new Date(today.getFullYear(), today.getMonth() - 1, 1); }
+        const pN = period === "month" ? new Date(pFrom.getFullYear(), pFrom.getMonth() + 1, 0).getDate() : n;
+        const label = period === "today" ? "today" : period === "week" ? "this week" : "this month";
+        const prevLabel = period === "today" ? "yesterday" : period === "week" ? "last week" : "last month";
+
+        // forecasts
+        const tomorrow = addDays(today, 1);
+        const sameDays = [1, 2, 3, 4].map(k => addDays(tomorrow, -7 * k)).filter(valid);       // the same weekday over the last 4 weeks
+        const nextMonthStart = new Date(today.getFullYear(), today.getMonth() + 1, 1), nextMonthDays = new Date(nextMonthStart.getFullYear(), nextMonthStart.getMonth() + 1, 0).getDate();
+        const last28 = addDays(today, -28), v28 = validCount(last28, 28);                       // rolling 4 weeks ending yesterday
+        const months = [1, 2, 3, 4].map(k => new Date(today.getFullYear(), today.getMonth() - k, 1)).map(m => ({ m, days: new Date(m.getFullYear(), m.getMonth() + 1, 0).getDate() })).filter(x => validCount(x.m, x.days) >= 7);
+        const predict = (id) => {
+            const daily28 = v28 >= 3 ? sumRange(id, last28, 28) / v28 : null;
+            const tom = sameDays.length ? sameDays.reduce((a, d) => a + val(id, d), 0) / sameDays.length : daily28;
+            const wk = daily28 == null ? null : daily28 * 7;
+            let mo = null;
+            if (months.length) mo = months.reduce((a, x) => a + sumRange(id, x.m, x.days) / validCount(x.m, x.days), 0) / months.length * nextMonthDays;
+            else if (daily28 != null) mo = daily28 * nextMonthDays;
+            return { tom, wk, mo, daily: daily28 };
+        };
+
+        const rows = stock.filter(i => use[i.ItemID]).map(i => {
+            const used = sumRange(i.ItemID, from, n), prev = sumRange(i.ItemID, pFrom, pN), p = predict(i.ItemID), qty = parseFloat(i.Quantity) || 0;
+            const perDay = p.daily != null ? p.daily : null, lasts = perDay > 0 ? qty / perDay : null;
+            return { i, used, prev, p, qty, lasts, ci: window.POS_COST.costInfo(byId[i.ItemID], byId) };
+        }).sort((a, b) => ((b.p.wk || 0) / Math.max(1, parseFloat(b.qty) || 1)) - ((a.p.wk || 0) / Math.max(1, parseFloat(a.qty) || 1)) || b.used - a.used);
+        const fq = (x) => x == null ? "—" : x >= 100 ? Math.round(x).toLocaleString() : x >= 10 ? (Math.round(x * 10) / 10).toString() : (Math.round(x * 100) / 100).toString();
+        const costUsed = rows.reduce((a, r) => a + r.used * (r.ci.cost || 0), 0);
+        const card = { background: "white", borderRadius: 12, boxShadow: "0 2px 8px rgba(0,0,0,0.06)", padding: 20, marginBottom: 20 };
+        const th = { textAlign: "right", padding: "8px 8px", fontSize: 12, color: "#666", fontWeight: 700, borderBottom: "2px solid #eee", whiteSpace: "nowrap" }, td = { textAlign: "right", padding: "9px 8px", fontSize: 14, borderBottom: "1px solid #f0f0f0", whiteSpace: "nowrap" };
+        const wd = tomorrow.toLocaleDateString("en-GB", { weekday: "long" });
+        const [open, setOpen] = useState({});
+        const mul = (x, k) => x == null ? null : x * k;
+        const kidsOf = (r) => {
+            if ((r.i.Category || "raw") !== "mix") return [];
+            return window.POS_COST.batchNeeds(byId[r.i.ItemID] || r.i, 1, byId).map(({ item, qty }) => {
+                const qn = parseFloat(item.Quantity) || 0, daily = mul(r.p.daily, qty), ci = window.POS_COST.costInfo(byId[item.ItemID] || item, byId);
+                return { i: item, used: r.used * qty, prev: r.prev * qty, p: { tom: mul(r.p.tom, qty), wk: mul(r.p.wk, qty), mo: mul(r.p.mo, qty), daily }, qty: qn, lasts: daily > 0 ? qn / daily : null, ci, via: r.i.Name };
+            });
+        };
+        const renderRow = (r, level, key) => {
+            const d = r.prev > 0 ? Math.round((r.used - r.prev) / r.prev * 100) : null;
+            const risk = r.p.tom != null && r.qty < r.p.tom ? "short" : r.lasts != null && r.lasts < 3 ? "soon" : "";
+            const kids = kidsOf(r), isOpen = !!open[key];
+            const out = [(
+                <tr key={key} onClick={() => level === 0 && setSel(sel === r.i.ItemID ? null : r.i.ItemID)} style={{ cursor: level === 0 ? "pointer" : "default", background: level ? "#fafbff" : sel === r.i.ItemID ? "#f3f4ff" : "transparent" }}>
+                    <td style={{ ...td, textAlign: "left", fontWeight: level ? 500 : 600, paddingLeft: 8 + level * 22 }}>
+                        {kids.length > 0 ? <span title={isOpen ? "Hide ingredients" : "Show ingredients"} onClick={(e) => { e.stopPropagation(); setOpen({ ...open, [key]: !isOpen }); }} style={{ display: "inline-block", width: 20, marginRight: 4, cursor: "pointer", color: "#667eea", fontSize: 13 }}>{isOpen ? "▼" : "▶"}</span> : <span style={{ display: "inline-block", width: 24 }} />}
+                        {level ? "↳ " : ""}{r.i.Name} <span style={{ color: "#999", fontWeight: 400, fontSize: 12 }}>({r.i.Unit})</span>
+                        {(r.i.Category || "") === "mix" && !level && <span style={{ marginLeft: 6, fontSize: 10, background: "#eef0fb", color: "#667eea", borderRadius: 8, padding: "1px 6px", fontWeight: 700 }}>PRE-MIX</span>}
+                    </td>
+                    <td style={td}><b>{fq(r.used)}</b></td>
+                    <td style={{ ...td, color: d == null ? "#999" : d > 0 ? "#e67e22" : "#27ae60", fontSize: 12 }}>{d == null ? "—" : (d > 0 ? "▲ " : d < 0 ? "▼ " : "") + Math.abs(d) + "%"}</td>
+                    <td style={td}>{fq(r.p.tom)}</td><td style={td}>{fq(r.p.wk)}</td><td style={td}>{fq(r.p.mo)}</td>
+                    <td style={{ ...td, fontWeight: 700, color: risk === "short" ? "#c0392b" : "inherit" }}>{fq(r.qty)}</td>
+                    <td style={{ ...td, fontWeight: 700, color: risk === "short" ? "#c0392b" : risk === "soon" ? "#e67e22" : "#27ae60" }}>{risk === "short" ? "⚠ short for tomorrow" : r.lasts == null ? "—" : r.lasts >= 60 ? "60+ days" : "~" + Math.max(0, Math.floor(r.lasts)) + " day" + (Math.floor(r.lasts) === 1 ? "" : "s")}</td>
+                </tr>
+            )];
+            if (isOpen && level < 4) kids.forEach(k => out.push(...renderRow(k, level + 1, key + ">" + k.i.ItemID)));
+            return out;
+        };
+        const selRow = rows.find(r => r.i.ItemID === sel);
+        const chart = selRow && (() => {
+            const days = Array.from({ length: 14 }, (_, k) => addDays(today, k - 13)), vals = days.map(d => val(selRow.i.ItemID, d)), pred = selRow.p.tom || 0, mx = Math.max(...vals, pred, 0.0001);
+            return (
+                <div style={{ marginTop: 14, padding: 14, background: "#f8f9ff", borderRadius: 10 }}>
+                    <div style={{ fontWeight: 700, marginBottom: 8 }}>{selRow.i.Name} — last 14 days & tomorrow ({selRow.i.Unit})</div>
+                    <div style={{ display: "flex", alignItems: "flex-end", gap: 5, height: 110 }}>
+                        {vals.map((v, k) => <div key={k} title={dkey(days[k]) + ": " + fq(v)} style={{ flex: 1, textAlign: "center", fontSize: 10, color: "#888" }}><div style={{ height: Math.max(2, v / mx * 80), background: "#667eea", borderRadius: "4px 4px 0 0", marginTop: 80 - Math.max(2, v / mx * 80) }} />{days[k].getDate()}</div>)}
+                        <div title="Forecast for tomorrow" style={{ flex: 1, textAlign: "center", fontSize: 10, color: "#e67e22", fontWeight: 700 }}><div style={{ height: Math.max(2, pred / mx * 80), background: "repeating-linear-gradient(45deg,#f5b041,#f5b041 4px,#fdebd0 4px,#fdebd0 8px)", border: "1px dashed #e67e22", borderRadius: "4px 4px 0 0", marginTop: 80 - Math.max(2, pred / mx * 80) }} />Tom.</div>
+                    </div>
+                </div>
+            );
+        })();
+        return (
+            <div style={card}>
+                <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8, marginBottom: 4 }}>
+                    <div style={{ fontSize: 16, fontWeight: 700 }}>📦 Stock usage & forecast</div>
+                    <div style={{ fontSize: 13, color: "#666" }}>Used {label}: <b>{rows.length ? "≈ " + Math.round(costUsed).toLocaleString() + " in ingredient cost" : "—"}</b></div>
+                </div>
+                <div style={{ fontSize: 12, color: "#888", marginBottom: 12 }}>Worked out from the dishes sold × their recipes. Forecast: tomorrow = the last {sameDays.length || 0} {wd}{sameDays.length === 1 ? "" : "s"}; next week = the last 4 weeks; next month = the last {months.length || "few"} month{months.length === 1 ? "" : "s"}. Tap a row for its chart.</div>
+                {rows.length === 0 ? <div style={{ color: "#999", padding: "26px 0", textAlign: "center" }}>No stock usage yet — link dish recipes (or a stock item on drinks) in Menu Management and make some sales.</div> : (
+                    <div style={{ overflowX: "auto" }}>
+                        <table style={{ width: "100%", borderCollapse: "collapse", minWidth: 760 }}>
+                            <thead><tr><th style={{ ...th, textAlign: "left" }}>Item</th><th style={th}>Used {label}</th><th style={th}>vs {prevLabel}</th><th style={th}>Tomorrow</th><th style={th}>Next 7 days</th><th style={th}>Next month</th><th style={th}>In stock</th><th style={th}>Lasts</th></tr></thead>
+                            <tbody>
+                                {rows.flatMap(r => renderRow(r, 0, r.i.ItemID))}
+                            </tbody>
+                        </table>
+                    </div>
+                )}
+                {chart}
+                {rows.length > 0 && v28 < 14 && <div style={{ marginTop: 10, fontSize: 12, color: "#e67e22" }}>ℹ️ Only {first ? Math.max(1, Math.round((today - new Date(first)) / 86400000)) : 0} day(s) of sales history so far — forecasts get more accurate as the history grows.</div>}
+            </div>
+        );
+    }
 
     // ── Dashboard: real shop numbers for a chosen period (Today / 7 days / 30 days) ──
     const dkey = (d) => d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");   // LOCAL date (the old code used UTC, which is wrong near midnight in Sri Lanka)
@@ -567,6 +711,8 @@
                         )}
                     </div>
                 </div>
+
+                <StockUsagePanel orders={orders} stock={stock} recipes={recipes} menu={menu} period={period} />
 
                 <div style={grid("repeat(auto-fit,minmax(300px,1fr))")}>
                     <div style={card}>
