@@ -304,6 +304,7 @@
                 if (!it || it.isDeal) return;
                 const name = String(it.name || it.Name || "").toLowerCase(); if (!name) return;
                 const qty = parseInt(it.qty || it.quantity, 10) || 1;
+                (Array.isArray(it.extras) ? it.extras : []).forEach(x => { const v = x && x.itemId && byId[x.itemId]; if (v) { const n = C.convert(parseFloat(x.qty) || 1, x.unit || v.Unit, v.Unit); put(v.ItemID, day, (n == null ? (parseFloat(x.qty) || 1) : n) * qty); } });
                 const ings = recBy[name] || [];
                 if (ings.length) {
                     ings.forEach(ing => {
@@ -595,7 +596,9 @@
         // profit = what the dishes sold for − what their ingredients cost (costs as they are now; dishes with no cost set count as unknown)
         const costMap = dishCostMap(menu, recipes, stock);
         const itemsOf = (o) => { let a = []; try { a = typeof o.Items === "string" ? JSON.parse(o.Items) : o.Items; } catch (e) {} return Array.isArray(a) ? a : []; };
-        const profitOf = (list) => { let rev = 0, cost = 0, known = 0; list.forEach(o => itemsOf(o).forEach(it => { const q = parseInt(it.qty || it.quantity, 10) || 1, r = q * (parseFloat(it.price || it.Price) || 0), c = costMap[String(it.name || it.Name || "").toLowerCase()]; rev += r; if (it.isDeal) { known += r; } else if (c != null) { cost += c * q; known += r; } })); return { rev, cost, known, profit: known - cost }; };
+        const stockById = {}; stock.forEach(r => { stockById[r.ItemID] = r; });
+        const exCost = (it) => (Array.isArray(it.extras) ? it.extras : []).reduce((a, x) => { const v = x && x.itemId && stockById[x.itemId]; if (!v) return a; const n = window.POS_COST.convert(parseFloat(x.qty) || 1, x.unit || v.Unit, v.Unit); return a + (n == null ? (parseFloat(x.qty) || 1) : n) * window.POS_COST.costInfo(v, stockById).cost; }, 0);
+        const profitOf = (list) => { let rev = 0, cost = 0, known = 0; list.forEach(o => itemsOf(o).forEach(it => { const q = parseInt(it.qty || it.quantity, 10) || 1, r = q * (parseFloat(it.price || it.Price) || 0), c = costMap[String(it.name || it.Name || "").toLowerCase()]; rev += r; if (it.isDeal) { known += r; } else if (c != null) { cost += (c + exCost(it)) * q; known += r; } })); return { rev, cost, known, profit: known - cost }; };
         const pf = profitOf(inPeriod), prevPf = profitOf(prevOrders);
         const hasCosts = Object.keys(costMap).length > 0;
         const expTotal = expenseBetween(expenses, startMs, endMs), prevExp = expenseBetween(expenses, prevStart, startMs);
@@ -863,7 +866,7 @@
       const [recipesList, setRecipesList] = useState([]);
       const [isEditMode, setIsEditMode] = useState(false);
       const [cookingRequired, setCookingRequired] = useState(true);
-      const [form, setForm]           = useState({ name:"", category:"Main Course", price:"", description:"", emoji:"🍽️", prepTime:"10 min", stockItemId:"" });
+      const [form, setForm]           = useState({ name:"", category:"Main Course", price:"", description:"", emoji:"🍽️", prepTime:"10 min", stockItemId:"", extras:[] });
       const C = window.POS_COST;
       const [inv, setInv]             = useState([]);
       const [recFull, setRecFull]     = useState([]);   // [{row, ings}]
@@ -897,7 +900,7 @@
                 .map(i => ({
                   id: i.ItemID, name: i.Name || "", category: i.Category || "Main Course",
                   price: parseFloat(i.Price)||0, status: String(i.Available).toLowerCase()==="false"?"inactive":"active",
-                  description: i.Description||"", emoji: i.Emoji||"🍽️", prepTime: i.PrepTime || "", stockItemId: i.StockItemID || "", autoOff: String(i.AutoOff) === "1"
+                  description: i.Description||"", emoji: i.Emoji||"🍽️", prepTime: i.PrepTime || "", stockItemId: i.StockItemID || "", extras: i.Extras || "", autoOff: String(i.AutoOff) === "1"
                 }))
               );
           }
@@ -933,7 +936,7 @@
          setIsEditMode(false);
          setEditItem(null);
          setCookingRequired(true);
-         setForm({ name:"", category:"Main Course", price:"", description:"", emoji:"🍽️", prepTime:"10 min", stockItemId:"" });
+         setForm({ name:"", category:"Main Course", price:"", description:"", emoji:"🍽️", prepTime:"10 min", stockItemId:"", extras:[] });
          setTargetMargin("");
          setShowModal(true);
       };
@@ -949,7 +952,8 @@
             description: item.description || "",
             emoji: item.emoji || "🍽️",
             prepTime: item.prepTime === "Bypass Prep" ? "10 min" : item.prepTime,
-            stockItemId: item.stockItemId || ""
+            stockItemId: item.stockItemId || "",
+            extras: window.POS_EXTRAS.parse(item.extras)
          });
          setTargetMargin("");
          setShowModal(true);
@@ -969,7 +973,8 @@
                     Description: form.description || "",
                     Emoji: form.emoji || "🍽️",
                     PrepTime: targetPrep,
-                    StockItemID: form.stockItemId || ""
+                    StockItemID: form.stockItemId || "",
+                    Extras: cookingRequired ? JSON.stringify((form.extras || []).filter(x => x.name)) : ""
                 });
                 toast("📝 Menu item updated successfully!");
             } else {
@@ -979,7 +984,7 @@
                   emoji: form.emoji||"🍽️",
                   prepTime: targetPrep
                 });
-                if (form.stockItemId && added && added.data) await window.POS_GAPI.updateRow("MenuItems", 0, added.data.itemId, { StockItemID: form.stockItemId });
+                if ((form.stockItemId || (cookingRequired && (form.extras || []).length)) && added && added.data) await window.POS_GAPI.updateRow("MenuItems", 0, added.data.itemId, { StockItemID: form.stockItemId || "", Extras: cookingRequired ? JSON.stringify((form.extras || []).filter(x => x.name)) : "" });
                 toast("✅ Menu item added successfully!");
             }
             await load();
@@ -1147,7 +1152,7 @@
               <tbody>
                 {filtered.map(item => (
                   <tr key={item.id}>
-                    <td><strong>{item.name}</strong></td>
+                    <td><strong>{item.name}</strong>{window.POS_EXTRAS.parse(item.extras).length > 0 && <div style={{fontSize:"11px",color:"#667eea",fontWeight:700}}>✨ {window.POS_EXTRAS.parse(item.extras).length} extra{window.POS_EXTRAS.parse(item.extras).length === 1 ? "" : "s"}</div>}</td>
                     <td><span className="badge badge-blue">{item.category}</span></td>
                     <td><strong>{currency} {parseFloat(item.price).toLocaleString()}</strong></td>
                     {(() => { const c = costOf(item); if (!c.has) return <><td style={{color:"#bbb"}}>—</td><td style={{color:"#bbb"}}>—</td></>;
@@ -1246,6 +1251,31 @@
                       <div style={{marginTop:"8px",display:"flex",gap:"8px",alignItems:"center",flexWrap:"wrap"}}>Target margin <input type="number" value={targetMargin} onChange={e=>setTargetMargin(e.target.value)} style={{width:"70px",padding:"6px",borderRadius:"8px",border:"2px solid #e8e8e8"}} /> %
                         {sug && <button className="btn btn-success" style={{padding:"5px 10px",fontSize:"12px"}} onClick={()=>setForm({...form,price:sug})}>Use {currency} {sug}</button>}</div>
                     </div>; })()}
+                  {cookingRequired && <div className="form-group" style={{gridColumn:"1/-1", background:"#faf7ff", border:"1px solid #e5dcff", borderRadius:"10px", padding:"12px"}}>
+                    <label style={{marginBottom:"2px"}}>✨ Customer extras — optional add-ons (e.g. extra spice, cheese)</label>
+                    <div style={{fontSize:"12px",color:"#888",marginBottom:"8px"}}>Customers and waiters will see a pop-up with these when they add this dish. Pick from your stock list so the stock is deducted, or add a custom one.</div>
+                    {(form.extras || []).map((x, k) => {
+                      const upd = (patch) => setForm({ ...form, extras: form.extras.map((y, j) => j === k ? { ...y, ...patch } : y) });
+                      const iv = x.itemId && invById[x.itemId]; const ec = iv ? (C.convert(parseFloat(x.qty) || 0, x.unit || iv.Unit, iv.Unit) ?? (parseFloat(x.qty) || 0)) * C.costInfo(iv, invById).cost : 0;
+                      return (
+                        <div key={x.id} style={{display:"grid", gridTemplateColumns:"1.6fr .8fr .7fr .7fr auto", gap:"6px", alignItems:"center", marginBottom:"6px"}}>
+                          <input value={x.name} onChange={e=>upd({name:e.target.value})} placeholder="Extra name" />
+                          <input type="number" min="0" value={x.price} onChange={e=>upd({price:e.target.value})} placeholder={"Price "+currency} title={"Extra price ("+currency+")"} />
+                          <input type="number" min="0" step="any" value={x.qty} onChange={e=>upd({qty:e.target.value})} placeholder="Uses" title="Stock used by one extra" disabled={!x.itemId} />
+                          <select value={x.unit} onChange={e=>upd({unit:e.target.value})} disabled={!x.itemId}>{C.UNITS.map(u=><option key={u} value={u}>{u}</option>)}</select>
+                          <button type="button" className="btn btn-ghost" style={{padding:"4px 8px"}} onClick={()=>setForm({...form, extras: form.extras.filter((_, j) => j !== k)})}>✕</button>
+                          {iv && <div style={{gridColumn:"1/-1",fontSize:"11px",color:"#999",marginTop:"-3px"}}>Stock: {iv.Name} · cost of one extra ≈ {currency} {Math.round(ec*100)/100}{parseFloat(x.price) > 0 && ec > 0 ? " · margin " + Math.round((parseFloat(x.price)-ec)/parseFloat(x.price)*100) + "%" : ""}</div>}
+                        </div>
+                      );
+                    })}
+                    <div style={{display:"flex", gap:"8px", flexWrap:"wrap"}}>
+                      <select value="" onChange={e=>{ const v = invById[e.target.value]; if (!v) return; setForm({...form, extras: [...(form.extras||[]), { id: "x"+Date.now().toString(36)+Math.floor(Math.random()*1000), name: v.Name, price: "", itemId: v.ItemID, qty: 1, unit: v.Unit || "pcs" }]}); }} style={{flex:1, minWidth:"200px"}}>
+                        <option value="">➕ Add an extra from your stock list…</option>
+                        {inv.slice().sort((a,b)=>String(a.Name).localeCompare(String(b.Name))).map(r=><option key={r.ItemID} value={r.ItemID}>{r.Name} ({r.Unit})</option>)}
+                      </select>
+                      <button type="button" className="btn btn-ghost" onClick={()=>setForm({...form, extras:[...(form.extras||[]), { id:"x"+Date.now().toString(36)+Math.floor(Math.random()*1000), name:"", price:"", itemId:"", qty:0, unit:"" }]})}>＋ Custom extra</button>
+                    </div>
+                  </div>}
                   {cookingRequired && (
                     <div className="form-group" style={{gridColumn:"1/-1"}}>
                       <label>Estimated Prep Time</label>
