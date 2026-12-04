@@ -1949,13 +1949,16 @@
                                         <div style={{ fontSize: "18px", fontWeight: 800 }}>{extrasFor.emoji || "🍽️"} {extrasFor.name}</div>
                                         <div style={{ color: "#64748b", fontSize: "13px", margin: "2px 0 12px" }}>Add any extras? (pick none, one or several)</div>
                                         {extrasFor.extras.map(x => {
-                                            const on = extrasPick.some(p => p.id === x.id);
+                                            const n = extrasPick.filter(p => p.id === x.id).length;
+                                            const dec = () => { const k = extrasPick.map(p => p.id).lastIndexOf(x.id); if (k > -1) setExtrasPick(extrasPick.filter((_, i) => i !== k)); };
+                                            const sb = { width: "34px", height: "34px", borderRadius: "50%", border: "none", fontSize: "20px", fontWeight: 800, cursor: "pointer" };
                                             return (
-                                                <label key={x.id} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "11px 12px", marginBottom: "6px", border: "2px solid " + (on ? "#7c3aed" : "#e2e8f0"), background: on ? "#f5f0ff" : "#fff", borderRadius: "10px", cursor: "pointer", fontWeight: 700 }}>
-                                                    <input type="checkbox" checked={on} onChange={() => setExtrasPick(on ? extrasPick.filter(p => p.id !== x.id) : [...extrasPick, x])} style={{ width: "18px", height: "18px" }} />
-                                                    <span style={{ flex: 1 }}>{x.name}</span>
-                                                    <span style={{ color: "#7c3aed" }}>{x.price > 0 ? "+ " + currency + " " + x.price.toFixed(2) : "Free"}</span>
-                                                </label>);
+                                                <div key={x.id} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "9px 12px", marginBottom: "6px", border: "2px solid " + (n ? "#7c3aed" : "#e2e8f0"), background: n ? "#f5f0ff" : "#fff", borderRadius: "10px", fontWeight: 700 }}>
+                                                    <span style={{ flex: 1 }}>{x.name}<small style={{ display: "block", color: "#7c3aed" }}>{x.price > 0 ? "+ " + currency + " " + x.price.toFixed(2) + " each" : "Free"}</small></span>
+                                                    {n > 0 && <button style={{ ...sb, background: "#e9e1ff", color: "#7c3aed" }} onClick={dec}>−</button>}
+                                                    {n > 0 && <span style={{ minWidth: "18px", textAlign: "center" }}>{n}</span>}
+                                                    <button style={{ ...sb, background: "#7c3aed", color: "#fff" }} onClick={() => setExtrasPick([...extrasPick, x])}>+</button>
+                                                </div>);
                                         })}
                                         <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, margin: "12px 2px" }}><span>Price</span><span>{currency} {(extrasFor.price + window.POS_EXTRAS.total(extrasPick)).toFixed(2)}</span></div>
                                         <div style={{ display: "flex", gap: "8px" }}>
