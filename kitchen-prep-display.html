@@ -971,7 +971,7 @@ function buildQueueFromOrders(orders) {
           totalOrdered  : totalQty,
           alreadyServed : preparedQty,
           note          : item.note || item.Notes || orderNotes,
-          extras        : (Array.isArray(item.extras) ? item.extras : []).map(function(x){ return x.name; }).join(", "),
+          extras        : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o.map(function(g){return (g.n>1?g.n+"× ":"")+g.name;}).join(", ");})(Array.isArray(item.extras) ? item.extras : []),
           chef          : item.chef || "",
           status        : itemStatus,
           urgency       : elapsed > 15 ? "high" : elapsed > 8 ? "med" : "low"
