@@ -1512,8 +1512,10 @@ window.POS_EXTRAS = (function () {
   const parse = (v) => { try { const a = typeof v === "string" ? JSON.parse(v || "[]") : v; return (Array.isArray(a) ? a : []).filter(x => x && x.name).map(x => ({ id: x.id || x.name, name: String(x.name), price: parseFloat(x.price) || 0, itemId: x.itemId || "", qty: parseFloat(x.qty) || 0, unit: x.unit || "" })); } catch (e) { return []; } };
   const total = (ex) => (ex || []).reduce((a, x) => a + (parseFloat(x.price) || 0), 0);
   const key = (ex) => (ex || []).map(x => x.id || x.name).sort().join(",");
-  const text = (line, cur) => (line && Array.isArray(line.extras) ? line.extras : []).map(x => "+ " + x.name + (cur && x.price > 0 ? " (" + cur + x.price + ")" : "")).join(", ");
-  return { parse, total, key, text };
+  // the same extra picked twice ("double spicy") appears twice in the list; group it for display
+  const group = (ex) => { const m = {}, o = []; (ex || []).forEach(x => { const k = x.id || x.name; if (m[k]) m[k].n++; else { m[k] = { ...x, n: 1 }; o.push(m[k]); } }); return o; };
+  const text = (line, cur) => group(line && Array.isArray(line.extras) ? line.extras : []).map(g => "+ " + (g.n > 1 ? g.n + "× " : "") + g.name + (cur && g.price > 0 ? " (" + cur + (g.price * g.n) + ")" : "")).join(", ");
+  return { parse, total, key, text, group };
 })();
 
 
