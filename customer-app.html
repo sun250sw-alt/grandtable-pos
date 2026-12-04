@@ -300,6 +300,12 @@
 <div id="root"></div>
 
 <script>
+window.POS_EXTRAS = (function () {
+  const parse = (v) => { try { const a = typeof v === "string" ? JSON.parse(v || "[]") : v; return (Array.isArray(a) ? a : []).filter(x => x && x.name).map(x => ({ id: x.id || x.name, name: String(x.name), price: parseFloat(x.price) || 0, itemId: x.itemId || "", qty: parseFloat(x.qty) || 0, unit: x.unit || "" })); } catch (e) { return []; } };
+  const total = (ex) => (ex || []).reduce((a, x) => a + (parseFloat(x.price) || 0), 0);
+  const key = (ex) => (ex || []).map(x => x.id || x.name).sort().join(",");
+  return { parse, total, key };
+})();
 window.POS_DEALS = (() => {
   const on = (v) => !["false", "0", "no", "off"].includes(String(v == null ? "1" : v).toLowerCase().trim());
   const hm = (t) => { const m = /^(\d{1,2}):(\d{2})/.exec(String(t || "")); return m ? (+m[1]) * 60 + (+m[2]) : -1; };
@@ -749,7 +755,7 @@ window.POS_DEALS = (() => {
                     {items.map((i, k) => (
                         <div key={k} style={{ display: "flex", fontSize: 13, marginTop: 6 }}>
                             <span style={{ width: 30 }}>{i.q}</span>
-                            <span style={{ flex: 1, color: Number(i.p) < 0 ? "#047857" : undefined, fontWeight: Number(i.p) < 0 ? 700 : undefined }}>{i.n}{Number(i.q) > 1 && Number(i.p) > 0 ? <div style={{ fontSize: 11, color: "#777" }}>@ {money(i.p)}</div> : null}{i.d ? <div style={{ fontSize: 11, color: "#047857", fontWeight: 400 }}>{i.d}</div> : null}</span>
+                            <span style={{ flex: 1, color: Number(i.p) < 0 ? "#047857" : undefined, fontWeight: Number(i.p) < 0 ? 700 : undefined }}>{i.n}{i.x ? <div style={{ fontSize: 11, color: "#7c3aed", fontWeight: 700 }}>+ {i.x}</div> : null}{Number(i.q) > 1 && Number(i.p) > 0 ? <div style={{ fontSize: 11, color: "#777" }}>@ {money(i.p)}</div> : null}{i.d ? <div style={{ fontSize: 11, color: "#047857", fontWeight: 400 }}>{i.d}</div> : null}</span>
                             <span style={{ width: 80, textAlign: "right", color: Number(i.p) < 0 ? "#047857" : undefined }}>{Number(i.p) ? (Number(i.p) < 0 ? "−" : "") + money(Math.abs((Number(i.q) || 0) * Number(i.p))) : ""}</span>
                         </div>
                     ))}
@@ -1006,7 +1012,8 @@ window.POS_DEALS = (() => {
                     price: price,
                     emoji: String(r.Emoji || r.emoji || "🍽️").trim(),
                     desc: String(r.Description || r.description || "").trim(),
-                    prepTime: String(r.PrepTime || r.prepTime || "").trim()
+                    prepTime: String(r.PrepTime || r.prepTime || "").trim(),
+                    extras: String(r.PrepTime || r.prepTime || "").trim() === "Bypass Prep" ? [] : window.POS_EXTRAS.parse(r.Extras || r.extras)
                 };
             }).filter(Boolean);
         };
@@ -1078,8 +1085,18 @@ window.POS_DEALS = (() => {
         });
 
         const totalItems = Object.values(cart).reduce((s, q) => s + q, 0);
-        const grossSubtotal = menuItems.reduce((s, item) => s + (cart[item.id] || 0) * item.price, 0);
-        const dealCalc = window.POS_DEALS.apply(menuItems.filter(i => cart[i.id] > 0).map(i => ({ name: i.name, qty: cart[i.id], price: i.price, category: i.cat })), dealsList, new Date(), { channel: mode === "delivery" ? "delivery" : "pickup", member: !!(acct && acct.member && isLive(acct)), rewards: (acct && acct.rewards || []).reduce((m, r) => { m[r.dealId] = r; return m; }, {}) });
+        // cart keys are "itemId" or "itemId~extraIds"; each key is one order line
+        const menuById = {}; menuItems.forEach(i => { menuById[i.id] = i; });
+        const lines = Object.keys(cart).map(k => {
+            const id = k.split("~")[0], item = menuById[id]; if (!item || !(cart[k] > 0)) return null;
+            const ids = k.indexOf("~") > -1 ? k.split("~")[1].split(",").filter(Boolean) : [];
+            const extras = (item.extras || []).filter(x => ids.includes(String(x.id)));
+            return { key: k, item, extras, qty: cart[k], unit: item.price + window.POS_EXTRAS.total(extras) };
+        }).filter(Boolean);
+        const qtyOfItem = (id) => lines.filter(l => l.item.id === id).reduce((a, l) => a + l.qty, 0);
+        const exText = (l) => l.extras.map(x => "+ " + x.name + (x.price > 0 ? " (" + currency + x.price.toLocaleString() + ")" : "")).join(", ");
+        const grossSubtotal = lines.reduce((s, l) => s + l.qty * l.unit, 0);
+        const dealCalc = window.POS_DEALS.apply(lines.map(l => ({ name: l.item.name, qty: l.qty, price: l.item.price, category: l.item.cat })), dealsList, new Date(), { channel: mode === "delivery" ? "delivery" : "pickup", member: !!(acct && acct.member && isLive(acct)), rewards: (acct && acct.rewards || []).reduce((m, r) => { m[r.dealId] = r; return m; }, {}) });
         const subtotal = grossSubtotal - dealCalc.discount;
         const isMember = !!(acct && acct.member && isLive(acct));
         const rewMap = (acct && acct.rewards || []).reduce((m, r) => { m[r.dealId] = r; return m; }, {});
@@ -1098,7 +1115,14 @@ window.POS_DEALS = (() => {
             });
         };
 
-        const cartItems = menuItems.filter(item => cart[item.id] > 0);
+        // dishes with extras ask first (pop-up); the rest add straight away
+        const [extrasFor, setExtrasFor] = useState(null);
+        const [extrasPick, setExtrasPick] = useState([]);
+        const tapAdd = (item) => { if (item.extras && item.extras.length) { setExtrasFor(item); setExtrasPick([]); } else setQty(item.id, 1); };
+        const tapRemove = (item) => { const ls = lines.filter(l => l.item.id === item.id); if (ls.length) setQty(ls[ls.length - 1].key, -1); };
+        const confirmExtras = (picked) => { const it = extrasFor; setExtrasFor(null); if (!it) return; setQty(it.id + (picked.length ? "~" + picked.map(x => x.id).sort().join(",") : ""), 1); };
+
+        const cartItems = lines;
 
         // ── 3. PLACE ORDER ──
         const handlePlaceOrder = async () => {
@@ -1134,12 +1158,13 @@ window.POS_DEALS = (() => {
                 CustomerPhone: form.phone,
                 CustomerAddress: mode === "delivery" ? (pin ? `GPS: ${pinCoords}` : form.address) : "",
                 WaiterName: mode === "delivery" ? "Online Delivery" : "Online Pickup",
-                Items: JSON.stringify(cartItems.map(item => ({
-                    name: item.name,
-                    qty: cart[item.id],
-                    price: item.price,
-                    category: item.cat,
-                    prepTime: item.prepTime || ""
+                Items: JSON.stringify(cartItems.map(l => ({
+                    name: l.item.name,
+                    qty: l.qty,
+                    price: l.unit,
+                    category: l.item.cat,
+                    prepTime: l.item.prepTime || "",
+                    ...(l.extras.length ? { extras: l.extras, basePrice: l.item.price } : {})
                 })).concat(dealCalc.dealLines)),
                 Subtotal: subtotal,
                 Tax: 0,
@@ -1185,12 +1210,12 @@ window.POS_DEALS = (() => {
             }
 
             setIsSubmitting(false);
-            const billItems = cartItems.map(i => ({ n: i.name, q: cart[i.id], p: i.price })).concat((dealCalc.dealLines || []).map(d => ({ n: d.name, q: d.qty || 1, p: d.price })));
-            const po = { orderId: realOrderId, total: total, mode: mode, items: cartItems.map(i => ({ name: i.name, qty: cart[i.id] })), bill: { orderId: realOrderId, date: new Date().toISOString(), type: mode === "delivery" ? "Delivery" : "Pickup", shop: shopName, items: billItems, total: total } };
+            const billItems = cartItems.map(l => ({ n: l.item.name, x: l.extras.map(e => e.name).join(", "), q: l.qty, p: l.unit })).concat((dealCalc.dealLines || []).map(d => ({ n: d.name, q: d.qty || 1, p: d.price })));
+            const po = { orderId: realOrderId, total: total, mode: mode, items: cartItems.map(l => ({ name: l.item.name, qty: l.qty })), bill: { orderId: realOrderId, date: new Date().toISOString(), type: mode === "delivery" ? "Delivery" : "Pickup", shop: shopName, items: billItems, total: total } };
             setPlacedOrder(po); saveJson("gt_last", po);
             // used reward lines (welcome gift / free item) can't be claimed again — hide them straight away
             try { const usedIds = (dealCalc.dealLines || []).filter(d => d.dealId).map(d => d.dealId); if (usedIds.length) setAcct(prev => { if (!prev || !prev.rewards) return prev; const a2 = { ...prev, rewards: prev.rewards.map(r => usedIds.includes(r.dealId) ? { ...r, available: 0, progress: r.type === "stamp" ? 0 : r.progress } : r) }; saveAcct(a2); return a2; }); } catch (e) {}
-            const recent = [{ orderId: realOrderId, date: new Date().toISOString(), total, mode, items: cartItems.map(i => cart[i.id] + "× " + i.name).join(", ") }, ...localOrders].slice(0, 10);
+            const recent = [{ orderId: realOrderId, date: new Date().toISOString(), total, mode, items: cartItems.map(l => l.qty + "× " + l.item.name + (l.extras.length ? " (" + l.extras.map(e => e.name).join(", ") + ")" : "")).join(", ") }, ...localOrders].slice(0, 10);
             setLocalOrders(recent); saveJson("gt_recent", recent);
             setOrderStatus("new");
             setScreen("tracking");
@@ -1380,7 +1405,7 @@ window.POS_DEALS = (() => {
                         {placedOrder.bill && (
                             <div style={card}>
                                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}><b>🧾 Your bill</b><span style={{ fontSize: 12, color: "#888" }}>{placedOrder.bill.type}</span></div>
-                                {placedOrder.bill.items.map((i, k) => <div key={k} style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "3px 0", color: Number(i.p) < 0 ? "#047857" : "#222", fontWeight: Number(i.p) < 0 ? 700 : 400 }}><span>{i.q}× {i.n}</span><span>{Number(i.p) < 0 ? "−" : ""}{currency}{Math.abs(i.q * i.p).toLocaleString()}</span></div>)}
+                                {placedOrder.bill.items.map((i, k) => <div key={k} style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "3px 0", color: Number(i.p) < 0 ? "#047857" : "#222", fontWeight: Number(i.p) < 0 ? 700 : 400 }}><span>{i.q}× {i.n}{i.x ? <small style={{ display: "block", color: "#7c3aed", fontWeight: 700 }}>+ {i.x}</small> : null}</span><span>{Number(i.p) < 0 ? "−" : ""}{currency}{Math.abs(i.q * i.p).toLocaleString()}</span></div>)}
                                 {placedOrder.bill.items.some(i => Number(i.p) < 0) && <div style={{ fontSize: 13, color: "#047857", fontWeight: 700, marginTop: 4 }}>You saved {currency}{(-placedOrder.bill.items.filter(i => Number(i.p) < 0).reduce((a, i) => a + i.q * i.p, 0)).toLocaleString()} with deals</div>}
                                 {(() => { const sum = placedOrder.bill.items.reduce((a, i) => a + i.q * i.p, 0), ex = Number(placedOrder.bill.total) - sum; return ex > 0.009 ? <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, marginTop: 4 }}><span>Delivery / other</span><span>{currency}{ex.toLocaleString()}</span></div> : null; })()}
                                 <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, fontSize: 17, borderTop: "1px dashed #ccc", marginTop: 8, paddingTop: 8 }}><span>Total</span><span>{currency}{Number(placedOrder.bill.total).toLocaleString()}</span></div>
@@ -1405,13 +1430,14 @@ window.POS_DEALS = (() => {
                         </div>
                         <div className="checkout-section">
                             <h3>Items ({totalItems})</h3>
-                            {cartItems.map(item => (
-                                <div key={item.id} className="checkout-item">
+                            {cartItems.map(l => (
+                                <div key={l.key} className="checkout-item">
                                     <div>
-                                        <div className="checkout-item-name">{item.emoji} {item.name}</div>
-                                        <div className="checkout-item-qty">× {cart[item.id]}</div>
+                                        <div className="checkout-item-name">{l.item.emoji} {l.item.name}</div>
+                                        {l.extras.length > 0 && <div style={{ fontSize: "12px", color: "#7c3aed", fontWeight: 700 }}>{exText(l)}</div>}
+                                        <div className="checkout-item-qty">× {l.qty}</div>
                                     </div>
-                                    <div className="checkout-item-price">{currency}{(item.price * cart[item.id]).toLocaleString()}</div>
+                                    <div className="checkout-item-price">{currency}{(l.unit * l.qty).toLocaleString()}</div>
                                 </div>
                             ))}
                         </div>
@@ -1485,14 +1511,14 @@ window.POS_DEALS = (() => {
                                     {item.desc && <div className="menu-card-desc">{item.desc}</div>}
                                     <div className="menu-card-bottom">
                                         <div className="menu-card-price">{currency}{item.price.toLocaleString()}</div>
-                                        {cart[item.id] ? (
+                                        {qtyOfItem(item.id) ? (
                                             <div className="qty-control">
-                                                <button className="qty-btn-sm" onClick={() => setQty(item.id, -1)}>−</button>
-                                                <span className="qty-num">{cart[item.id]}</span>
-                                                <button className="qty-btn-sm filled" onClick={() => setQty(item.id, 1)}>+</button>
+                                                <button className="qty-btn-sm" onClick={() => tapRemove(item)}>−</button>
+                                                <span className="qty-num">{qtyOfItem(item.id)}</span>
+                                                <button className="qty-btn-sm filled" onClick={() => tapAdd(item)}>+</button>
                                             </div>
                                         ) : (
-                                            <button className="add-btn" disabled={closed} onClick={() => setQty(item.id, 1)}>+</button>
+                                            <button className="add-btn" disabled={closed} onClick={() => tapAdd(item)}>+</button>
                                         )}
                                     </div>
                                 </div>
@@ -1501,6 +1527,28 @@ window.POS_DEALS = (() => {
                     )}
                 </div>
 
+                {extrasFor && (
+                    <div onClick={() => setExtrasFor(null)} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,.55)", zIndex: 9999, display: "flex", alignItems: "flex-end", justifyContent: "center" }}>
+                        <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: "20px 20px 0 0", width: "100%", maxWidth: "480px", maxHeight: "85vh", overflowY: "auto", padding: "20px 18px 24px" }}>
+                            <div style={{ fontSize: 19, fontWeight: 800 }}>{extrasFor.emoji} {extrasFor.name}</div>
+                            <div style={{ color: "#777", fontSize: 14, margin: "3px 0 14px" }}>Would you like to add any extras?</div>
+                            {extrasFor.extras.map(x => {
+                                const on = extrasPick.some(p => p.id === x.id);
+                                return (
+                                    <label key={x.id} style={{ display: "flex", alignItems: "center", gap: 12, padding: "13px 14px", marginBottom: 8, border: "2px solid " + (on ? "#f39c12" : "#eee"), background: on ? "#fff8ec" : "#fff", borderRadius: 12, cursor: "pointer", fontWeight: 700, fontSize: 15 }}>
+                                        <input type="checkbox" checked={on} onChange={() => setExtrasPick(on ? extrasPick.filter(p => p.id !== x.id) : [...extrasPick, x])} style={{ width: 20, height: 20, accentColor: "#f39c12" }} />
+                                        <span style={{ flex: 1 }}>{x.name}</span>
+                                        <span style={{ color: "#b9770e" }}>{x.price > 0 ? "+ " + currency + x.price.toLocaleString() : "Free"}</span>
+                                    </label>);
+                            })}
+                            <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, fontSize: 16, margin: "14px 2px" }}><span>Item price</span><span>{currency}{(extrasFor.price + window.POS_EXTRAS.total(extrasPick)).toLocaleString()}</span></div>
+                            <div style={{ display: "flex", gap: 10 }}>
+                                <button onClick={() => confirmExtras([])} style={{ flex: 1, padding: 14, border: "none", borderRadius: 12, background: "#f1f1f1", fontWeight: 700, fontSize: 15 }}>No thanks</button>
+                                <button onClick={() => confirmExtras(extrasPick)} style={{ flex: 2, padding: 14, border: "none", borderRadius: 12, background: "#1a1a2e", color: "#fff", fontWeight: 800, fontSize: 15 }}>Add to order</button>
+                            </div>
+                        </div>
+                    </div>
+                )}
                 {totalItems > 0 && !closed && (
                     <div className="cart-bar" onClick={() => setScreen("checkout")}>
                         <div className="cart-bar-left">
