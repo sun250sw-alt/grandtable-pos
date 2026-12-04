@@ -326,7 +326,7 @@ window.POS_GAPI = (() => {
   async function _buildSheets(restaurantName) {
     const tabDefs = [
       { name:"Orders",     headers:["OrderID","TableNumber","CustomerName","WaiterName","Items","Subtotal","Tax","Total","Status","OrderTime","Notes"] },
-      { name:"MenuItems",  headers:["ItemID","Name","Category","Price","Description","Available","PrepTime","Emoji"] },
+      { name:"MenuItems",  headers:["ItemID","Name","Category","Price","Description","Available","PrepTime","Emoji","Extras"] },
       { name:"Tables",     headers:["TableID","TableNumber","Capacity","Status","CurrentWaiter","Guests","OpenedAt"] },
       { name:"Inventory",  headers:["ItemID","Name","Unit","Quantity","ReorderLevel","LastUpdated","Supplier","Cost"] },
       { name:"Staff",      headers:["StaffID","Name","Role","Email","Status","JoinDate","Approved"] },
@@ -553,6 +553,9 @@ window.POS_GAPI = (() => {
         if (recipeRow && recipeRow.Ingredients) { try { ingredients = JSON.parse(recipeRow.Ingredients); } catch (e) { ingredients = []; } }
         if (!Array.isArray(ingredients)) ingredients = [];
 
+        for (const x of (Array.isArray(item.extras) ? item.extras : [])) {     // chosen extras use their own stock
+          if (x && x.itemId && byId[x.itemId]) { const inv = byId[x.itemId]; const n = C.convert(parseFloat(x.qty) || 1, x.unit || inv.Unit, inv.Unit); add(inv, (n == null ? (parseFloat(x.qty) || 1) : n) * qty); }
+        }
         if (ingredients.length) {
           for (const ing of ingredients) {
             if (!ing.name && !ing.itemId) continue;
@@ -680,9 +683,9 @@ window.POS_GAPI = (() => {
         try {
           const old = (await getRows("Orders")).find(o => o.OrderID === data.orderId);
           let was = []; try { was = JSON.parse((old && old.Items) || "[]"); } catch (e) {}
-          const have = {}; (Array.isArray(was) ? was : []).forEach(i => { const k = String(i.name || i.Name || "").toLowerCase(); have[k] = (have[k] || 0) + (parseInt(i.qty || i.quantity || 1, 10) || 1); });
-          const now = {}; data.items.forEach(i => { const nm = i.name || i.Name; const k = String(nm || "").toLowerCase(); if (!k) return; now[k] = now[k] || { name: nm, qty: 0 }; now[k].qty += parseInt(i.qty || i.quantity || 1, 10) || 1; });
-          Object.keys(now).forEach(k => { const d = now[k].qty - (have[k] || 0); if (d > 0) extra.push({ name: now[k].name, qty: d }); });
+          const have = {}; (Array.isArray(was) ? was : []).forEach(i => { const k = String(i.name || i.Name || "").toLowerCase() + "|" + window.POS_EXTRAS.key(i.extras); have[k] = (have[k] || 0) + (parseInt(i.qty || i.quantity || 1, 10) || 1); });
+          const now = {}; data.items.forEach(i => { const nm = i.name || i.Name; const k = String(nm || "").toLowerCase() + "|" + window.POS_EXTRAS.key(i.extras); if (!nm) return; now[k] = now[k] || { name: nm, qty: 0, extras: i.extras }; now[k].qty += parseInt(i.qty || i.quantity || 1, 10) || 1; });
+          Object.keys(now).forEach(k => { const d = now[k].qty - (have[k] || 0); if (d > 0) extra.push({ name: now[k].name, qty: d, extras: now[k].extras }); });
         } catch (e) { console.error("order diff:", e); }
       }
       await updateRow("Orders", 0, data.orderId, updates);
@@ -1502,6 +1505,18 @@ window.POS_COST = (function () {
 })();
 
 
+// ── Dish extras (add-ons such as extra spice / cheese): stored on the menu item, chosen per order line ──
+// Menu item: Extras = JSON [{ id, name, price, itemId, qty, unit }]   (itemId/qty/unit = the stock used up by ONE extra)
+// Order line: { name, qty, price (= dish price + extras), basePrice, extras: [{ id, name, price, itemId, qty, unit }] }
+window.POS_EXTRAS = (function () {
+  const parse = (v) => { try { const a = typeof v === "string" ? JSON.parse(v || "[]") : v; return (Array.isArray(a) ? a : []).filter(x => x && x.name).map(x => ({ id: x.id || x.name, name: String(x.name), price: parseFloat(x.price) || 0, itemId: x.itemId || "", qty: parseFloat(x.qty) || 0, unit: x.unit || "" })); } catch (e) { return []; } };
+  const total = (ex) => (ex || []).reduce((a, x) => a + (parseFloat(x.price) || 0), 0);
+  const key = (ex) => (ex || []).map(x => x.id || x.name).sort().join(",");
+  const text = (line, cur) => (line && Array.isArray(line.extras) ? line.extras : []).map(x => "+ " + x.name + (cur && x.price > 0 ? " (" + cur + x.price + ")" : "")).join(", ");
+  return { parse, total, key, text };
+})();
+
+
 // ── Low-stock bar for kitchen screens: a layer along the bottom listing what is running low / out, plus a pop-up when something newly runs low ──
 window.POS_STOCKBAR = (() => {
   let started = false, prev = null, bar, toast, toastTimer;
@@ -1617,7 +1632,7 @@ window.POS_DEALS = (() => {
     date = date || new Date(); ctx = ctx || {};
     const member = !!ctx.member, avail = {}; Object.keys(ctx.rewards || {}).forEach(k => { avail[k] = parseInt((ctx.rewards[k] || {}).available, 10) || 0; });
     const pc = { avail, member };
-    const units = []; (lines || []).forEach(l => { if (!l || l.isDeal) return; const q = Math.min(200, parseInt(l.qty || l.quantity || 1, 10) || 1); for (let i = 0; i < q; i++) units.push({ name: l.name || l.Name, cat: l.category || l.cat || "", price: parseFloat(l.price) || 0, used: false }); });
+    const units = []; (lines || []).forEach(l => { if (!l || l.isDeal) return; const q = Math.min(200, parseInt(l.qty || l.quantity || 1, 10) || 1); for (let i = 0; i < q; i++) units.push({ name: l.name || l.Name, cat: l.category || l.cat || "", price: parseFloat(l.basePrice != null ? l.basePrice : l.price) || 0, used: false }); });
     const live = (deals || []).filter(d => isLive(d, date) && chanOk(d, ctx.channel) && (member || !(REWARD(String(d.Type || "").toLowerCase()) || String(d.Audience || "all").toLowerCase() === "members"))), applied = [];
     for (let guard = 0; guard < 25; guard++) {
       let best = null;
