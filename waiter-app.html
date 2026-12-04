@@ -565,7 +565,7 @@
                 <div style="border-top:1px dashed #000; border-bottom:1px dashed #000; padding:6px 0; margin-bottom:6px;">
                     ${items.map(it => `
                         <div style="display:flex; justify-content:space-between; margin-bottom:3px;">
-                            <span>${it.qty || it.quantity}x ${it.name || it.Name}${it.detail ? `<br><small style="font-size:9px;">(${it.detail})</small>` : ""}</span>
+                            <span>${it.qty || it.quantity}x ${it.name || it.Name}${it.detail ? `<br><small style="font-size:9px;">(${it.detail})</small>` : ""}${it.extras && it.extras.length ? `<br><small style="font-size:9px;">${window.POS_EXTRAS.text(it)}</small>` : ""}</span>
                             <span>${parseFloat(it.price) < 0 ? "-" : ""}${currency} ${Math.abs(parseFloat(it.price) * parseInt(it.qty || it.quantity || 1)).toFixed(2)}</span>
                         </div>
                     `).join("")}
@@ -1058,7 +1058,8 @@
                                 price      : parseFloat(item.Price || item.price) || 0,
                                 description: item.Description || item.description || "",
                                 emoji      : item.Emoji || item.emoji || "🍽️",
-                                prepTime   : item.PrepTime || item.prepTime || ""
+                                prepTime   : item.PrepTime || item.prepTime || "",
+                                extras     : (item.PrepTime || item.prepTime) === "Bypass Prep" ? [] : window.POS_EXTRAS.parse(item.Extras || item.extras)
                             }))
                         );
                     }
@@ -1129,20 +1130,25 @@
                 setTillCashTendered("");
             };
 
+            // dishes with extras open a pop-up first; everything else goes straight in
+            const [extrasFor, setExtrasFor] = React.useState(null);
+            const [extrasPick, setExtrasPick] = React.useState([]);
             const addToOrder = (item) => {
-                const existing = orderItems.find(oi => oi.id === item.id);
-                if (existing) {
-                    setOrderItems(orderItems.map(oi => 
-                        oi.id === item.id ? { ...oi, quantity: oi.quantity + 1 } : oi
-                    ));
-                } else {
-                    setOrderItems([...orderItems, { ...item, quantity: 1 }]);
-                }
+                if (item.extras && item.extras.length) { setExtrasFor(item); setExtrasPick([]); return; }
+                addLine(item, []);
+            };
+            const addLine = (item, extras) => {
+                const lineKey = item.id + "~" + window.POS_EXTRAS.key(extras);
+                const unit = item.price + window.POS_EXTRAS.total(extras);
+                setOrderItems(prev => {
+                    if (prev.find(oi => (oi.lineKey || oi.id) === lineKey)) return prev.map(oi => (oi.lineKey || oi.id) === lineKey ? { ...oi, quantity: oi.quantity + 1 } : oi);
+                    return [...prev, { ...item, lineKey, basePrice: item.price, extras, price: unit, quantity: 1 }];
+                });
             };
 
-            const updateQuantity = (itemId, delta) => {
+            const updateQuantity = (lineKey, delta) => {
                 setOrderItems(orderItems.map(item => {
-                    if (item.id === itemId) {
+                    if ((item.lineKey || item.id) === lineKey) {
                         const newQty = item.quantity + delta;
                         return newQty > 0 ? { ...item, quantity: newQty } : null;
                     }
@@ -1164,7 +1170,7 @@
                 return () => { alive = false; };
             }, [member && member.MemberID, orderItems.length]);
             const dealChannel = selectedTable ? "dinein" : (selectedTakeawayOrder && window.POS_DEALS ? window.POS_DEALS.channelOf(selectedTakeawayOrder) : "takeaway");
-            const dealCalc = window.POS_DEALS ? window.POS_DEALS.apply(orderItems.map(i => ({ name: i.name, qty: i.quantity, price: i.price, category: i.category })), dealList, new Date(), { ...memberCtx, channel: dealChannel }) : { discount: 0, applied: [] };
+            const dealCalc = window.POS_DEALS ? window.POS_DEALS.apply(orderItems.map(i => ({ name: i.name, qty: i.quantity, price: i.basePrice != null ? i.basePrice : i.price, category: i.category })), dealList, new Date(), { ...memberCtx, channel: dealChannel }) : { discount: 0, applied: [] };
             const dealRows = dealCalc.applied.map(a => (
                 <div key={a.id || a.name} className="order-item-row" style={{ background: "#ecfdf5", borderRadius: "8px" }}>
                     <div><div className="oir-name" style={{ color: "#047857" }}>{a.reward ? "🎁" : "🏷️"} {a.name}{a.times > 1 ? " ×" + a.times : ""}</div><div className="oir-price" style={{ color: "#047857" }}>{Object.keys(a.got || {}).map(k => (a.got[k] > 1 ? a.got[k] + "× " : "") + k).join(" + ")} · <b>−{currency} {a.saving.toFixed(2)}</b></div></div>
@@ -1217,7 +1223,8 @@
                                 qty: i.quantity, 
                                 price: i.price,
                                 category: i.category,
-                                prepTime: i.prepTime
+                                prepTime: i.prepTime,
+                                ...(i.extras && i.extras.length ? { extras: i.extras, basePrice: i.basePrice } : {})
                             })),
                             subtotal     : subtotal,
                             tax          : tax,
@@ -1285,7 +1292,7 @@
                         } catch(e){}
                         
                         items.forEach(newItem => {
-                            const existing = itemsArray.find(it => (it.name || it.Name) === newItem.name);
+                            const existing = itemsArray.find(it => (it.name || it.Name) === newItem.name && !it.isDeal && window.POS_EXTRAS.key(it.extras) === window.POS_EXTRAS.key(newItem.extras));
                             if (existing) {
                                 existing.qty = (parseInt(existing.qty || existing.quantity || 1, 10) + newItem.quantity);
                                 if (newItem.prepTime !== "Bypass Prep") {
@@ -1299,6 +1306,7 @@
                                     price: newItem.price,
                                     category: newItem.category,
                                     prepTime: newItem.prepTime,
+                                    ...(newItem.extras && newItem.extras.length ? { extras: newItem.extras, basePrice: newItem.basePrice } : {}),
                                     status: "new"
                                 });
                             }
@@ -1495,7 +1503,8 @@
                             qty: i.quantity, 
                             price: i.price,
                             category: i.category,
-                            prepTime: i.prepTime
+                            prepTime: i.prepTime,
+                            ...(i.extras && i.extras.length ? { extras: i.extras, basePrice: i.basePrice } : {})
                         })).concat(dealCalc.dealLines || []),
                         subtotal    : subtotal,
                         tax         : tax,
@@ -1934,6 +1943,28 @@
                                     ))}
                                 </div>
                             )}
+                            {extrasFor && (
+                                <div onClick={() => setExtrasFor(null)} style={{ position: "fixed", inset: 0, background: "rgba(15,23,42,.55)", zIndex: 9999, display: "flex", alignItems: "center", justifyContent: "center", padding: "16px" }}>
+                                    <div onClick={e => e.stopPropagation()} style={{ background: "#fff", borderRadius: "16px", width: "100%", maxWidth: "420px", maxHeight: "86vh", overflowY: "auto", padding: "18px", boxShadow: "0 20px 50px rgba(0,0,0,.35)" }}>
+                                        <div style={{ fontSize: "18px", fontWeight: 800 }}>{extrasFor.emoji || "🍽️"} {extrasFor.name}</div>
+                                        <div style={{ color: "#64748b", fontSize: "13px", margin: "2px 0 12px" }}>Add any extras? (pick none, one or several)</div>
+                                        {extrasFor.extras.map(x => {
+                                            const on = extrasPick.some(p => p.id === x.id);
+                                            return (
+                                                <label key={x.id} style={{ display: "flex", alignItems: "center", gap: "10px", padding: "11px 12px", marginBottom: "6px", border: "2px solid " + (on ? "#7c3aed" : "#e2e8f0"), background: on ? "#f5f0ff" : "#fff", borderRadius: "10px", cursor: "pointer", fontWeight: 700 }}>
+                                                    <input type="checkbox" checked={on} onChange={() => setExtrasPick(on ? extrasPick.filter(p => p.id !== x.id) : [...extrasPick, x])} style={{ width: "18px", height: "18px" }} />
+                                                    <span style={{ flex: 1 }}>{x.name}</span>
+                                                    <span style={{ color: "#7c3aed" }}>{x.price > 0 ? "+ " + currency + " " + x.price.toFixed(2) : "Free"}</span>
+                                                </label>);
+                                        })}
+                                        <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, margin: "12px 2px" }}><span>Price</span><span>{currency} {(extrasFor.price + window.POS_EXTRAS.total(extrasPick)).toFixed(2)}</span></div>
+                                        <div style={{ display: "flex", gap: "8px" }}>
+                                            <button className="btn" style={{ flex: 1, background: "#f1f5f9", color: "#334155" }} onClick={() => { addLine(extrasFor, []); setExtrasFor(null); }}>No extras</button>
+                                            <button className="btn" style={{ flex: 2, background: "#7c3aed", color: "#fff" }} onClick={() => { addLine(extrasFor, extrasPick); setExtrasFor(null); }}>Add to order</button>
+                                        </div>
+                                    </div>
+                                </div>
+                            )}
                         </div>
 
                         {/* ── COLUMN 3: ORDER DETAILS, LIVE DISH STATUS & BILLING ── */}
@@ -2073,7 +2104,7 @@
                                                             return (
                                                                 <div key={idx} className="dish-row">
                                                                     <div className="dish-row-top">
-                                                                        <span>{item.qty || item.quantity}× {item.name || item.Name}</span>
+                                                                        <span>{item.qty || item.quantity}× {item.name || item.Name}{item.extras && item.extras.length > 0 && <small style={{ display: "block", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item)}</small>}</span>
                                                                         <span style={{ fontWeight: 800, fontSize: '11px', color: statusColor }}>{itemStatusText}</span>
                                                                     </div>
                                                                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '2px' }}>
@@ -2105,15 +2136,15 @@
                                                         <h3 style={{ fontSize: '13px', color: '#1e1b4b', marginBottom: '8px' }}>🛒 New Add-on Cart</h3>
                                                         <div className="order-items-list" style={{ maxHeight: '120px' }}>
                                                             {orderItems.map(item => (
-                                                                <div key={item.id} className="order-item-row" style={{ background: 'white' }}>
+                                                                <div key={item.lineKey || item.id} className="order-item-row" style={{ background: 'white' }}>
                                                                     <div>
-                                                                        <div className="oir-name">{item.name}</div>
+                                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 && <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div>}
                                                                         <div className="oir-price">{currency} {item.price.toFixed(2)} × {item.quantity} = {currency} {(item.price * item.quantity).toFixed(2)}</div>
                                                                     </div>
                                                                     <div className="oir-controls">
-                                                                        <button className="qty-btn" onClick={() => updateQuantity(item.id, -1)}>−</button>
+                                                                        <button className="qty-btn" onClick={() => updateQuantity(item.lineKey || item.id, -1)}>−</button>
                                                                         <span style={{ fontWeight: 800, minWidth: '18px', textAlign: 'center', fontSize: '13px' }}>{item.quantity}</span>
-                                                                        <button className="qty-btn" onClick={() => updateQuantity(item.id, 1)}>+</button>
+                                                                        <button className="qty-btn" onClick={() => updateQuantity(item.lineKey || item.id, 1)}>+</button>
                                                                     </div>
                                                                 </div>
                                                             ))}
@@ -2290,15 +2321,15 @@
                                     <div>
                                         <div className="order-items-list" style={{ maxHeight: '160px' }}>
                                             {orderItems.map(item => (
-                                                <div key={item.id} className="order-item-row">
+                                                <div key={item.lineKey || item.id} className="order-item-row">
                                                     <div>
-                                                        <div className="oir-name">{item.name}</div>
+                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 && <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div>}
                                                         <div className="oir-price">{currency} {item.price.toFixed(2)} × {item.quantity} = {currency} {(item.price * item.quantity).toFixed(2)}</div>
                                                     </div>
                                                     <div className="oir-controls">
-                                                        <button className="qty-btn" onClick={() => updateQuantity(item.id, -1)}>−</button>
+                                                        <button className="qty-btn" onClick={() => updateQuantity(item.lineKey || item.id, -1)}>−</button>
                                                         <span style={{ fontWeight: 800, minWidth: '18px', textAlign: 'center', fontSize: '13px' }}>{item.quantity}</span>
-                                                        <button className="qty-btn" onClick={() => updateQuantity(item.id, 1)}>+</button>
+                                                        <button className="qty-btn" onClick={() => updateQuantity(item.lineKey || item.id, 1)}>+</button>
                                                     </div>
                                                 </div>
                                             ))}
@@ -2402,7 +2433,7 @@
                                 <div style={{ background: '#f8fafc', borderRadius: '10px', padding: '12px', margin: '14px 0', border: '1px solid #e2e8f0', maxHeight: '160px', overflowY: 'auto' }}>
                                     {addonConfirmData.items.map((it, idx) => (
                                         <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', fontSize: '13px', padding: '4px 0', borderBottom: '1px dashed #e2e8f0' }}>
-                                            <span>{it.quantity}× {it.name}</span>
+                                            <span>{it.quantity}× {it.name}{it.extras && it.extras.length > 0 && <small style={{ display: "block", color: "#7c3aed" }}>{window.POS_EXTRAS.text(it)}</small>}</span>
                                             <strong style={{ color: '#1e1b4b' }}>{currency} {(it.price * it.quantity).toFixed(2)}</strong>
                                         </div>
                                     ))}
