@@ -203,6 +203,7 @@
         .checkout-section { padding: 20px; border-bottom: 8px solid #f8f9fa; }
         .checkout-section h3 { font-size: 16px; font-weight: 700; margin-bottom: 14px; }
 
+        @media print { body.print-bill * { visibility: hidden !important; } body.print-bill #bill-card, body.print-bill #bill-card * { visibility: visible !important; } body.print-bill #bill-card { position: absolute; left: 0; top: 0; width: 100%; box-shadow: none !important; } }
         .checkout-item { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; }
         .checkout-item-name { font-size: 14px; font-weight: 600; }
         .checkout-item-qty { color: #888; font-size: 13px; margin-top: 2px; }
@@ -655,8 +656,8 @@ window.POS_DEALS = (() => {
         const sz = size || 200;
         return src ? <img alt="Your member QR code" src={src} style={{ width: sz, height: sz, imageRendering: "pixelated" }} /> : <div>QR unavailable</div>;
     }
-    function BottomNav({ screen, setScreen, activeOrder }) {
-        const items = [["menu", "🍽️", "Menu"], ["qr", "📱", "My QR"], ["recent", "🧾", "Recent"], ["tracking", "📦", "Order status"]];
+    function BottomNav({ screen, setScreen, activeOrder, guest }) {
+        const items = [["menu", "🍽️", "Menu"], ["qr", "📱", "My QR"], ["recent", "🧾", "Recent"], guest ? ["tracking", "📄", "My bill"] : ["tracking", "📦", "Order status"]];
         return (
             <div className="bottom-nav">
                 {items.map(([k, ic, label]) => (
@@ -1045,7 +1046,7 @@ window.POS_DEALS = (() => {
         // App — a customer tracking their order has no Google session
         // either, so this also can't go through POS_GAPI. ──
         useEffect(() => {
-            if (screen !== "tracking" || !placedOrder) return;
+            if (screen !== "tracking" || !placedOrder || !(acct && acct.member && isLive(acct))) return;
             let stop = false;
             const poll = async () => {
                 try {
@@ -1060,7 +1061,7 @@ window.POS_DEALS = (() => {
             poll();
             const pollInterval = setInterval(() => { if (pageActive(45 * 60 * 1000)) poll(); }, 4000);
             return () => { stop = true; clearInterval(pollInterval); };
-        }, [screen, placedOrder && placedOrder.orderId]);
+        }, [screen, placedOrder && placedOrder.orderId, !!(acct && acct.member && isLive(acct))]);
         // a different order starts with a clean rating form
         useEffect(() => { setRate({ food: 0, driver: 0, comment: "", sent: false, busy: false, err: "" }); setOrderExtra({ driver: null, rating: null }); }, [placedOrder && placedOrder.orderId]);
         const submitRating = async () => {
@@ -1224,8 +1225,9 @@ window.POS_DEALS = (() => {
 
         // ── 4. TRACKING / ORDER STATUS SCREEN ──
         const isDoneStatus = ["delivered", "completed", "closed"].includes(orderStatus);
-        const activeOrder = !!placedOrder && !isDoneStatus && orderStatus !== "cancelled";
-        const nav = <BottomNav screen={screen} setScreen={setScreen} activeOrder={activeOrder} />;
+        const isGuest = !(acct && acct.member && isLive(acct));   // signed out: no live tracking (it would reset on reload) — a saveable bill instead
+        const activeOrder = !isGuest && !!placedOrder && !isDoneStatus && orderStatus !== "cancelled";
+        const nav = <BottomNav screen={screen} setScreen={setScreen} activeOrder={activeOrder} guest={isGuest} />;
         // Header (shop name, account, delivery/pickup, notices) stays on top of every tab
         const headBlock = (
             <React.Fragment>
@@ -1304,6 +1306,52 @@ window.POS_DEALS = (() => {
         }
         if (screen === "recent") {
             return <div className="app">{accountModal}{headBlock}{sessionExpired && <div style={{ background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, padding: "10px 12px", fontSize: 14, margin: "12px 16px" }}>🔒 You've been signed out. <b style={{ textDecoration: "underline", cursor: "pointer" }} onClick={() => openAcct("signin")}>Sign in again</b> to see your rewards and profile.</div>}<RecentScreen onRewards={setRewards} acct={acct} currency={currency} onOpen={openAcct} localOrders={localOrders} />{nav}</div>;
+        }
+        if (screen === "tracking" && isGuest) {
+            if (!placedOrder || !placedOrder.bill) {
+                return (
+                    <div className="app">
+                        {headBlock}
+                        <div style={{ padding: "40px 24px", textAlign: "center" }}>
+                            <div style={{ fontSize: 56 }}>📄</div>
+                            <h2>No bill yet</h2>
+                            <p style={{ color: "#777" }}>After you place an order, your bill appears here so you can save it as a PDF and show it at the counter.</p>
+                            <button className="new-order-btn" onClick={() => setScreen("menu")}>Browse the menu</button>
+                        </div>
+                        {nav}
+                    </div>
+                );
+            }
+            const bl = placedOrder.bill, num = (String(placedOrder.orderId).match(/(\d+)\s*$/) || [])[1] || placedOrder.orderId;
+            const savePdf = () => { document.body.classList.add("print-bill"); const done = () => { document.body.classList.remove("print-bill"); window.removeEventListener("afterprint", done); }; window.addEventListener("afterprint", done); setTimeout(() => { try { window.print(); } catch (e) {} setTimeout(done, 1500); }, 50); };
+            return (
+                <div className="app">
+                    {headBlock}
+                    <div style={{ padding: "16px" }}>
+                        <div style={{ background: "#ecfdf5", border: "1px solid #a7f3d0", borderRadius: 14, padding: 14, textAlign: "center", marginBottom: 14 }}>
+                            <div style={{ fontWeight: 800, color: "#047857" }}>✅ Order placed</div>
+                            <div style={{ fontSize: 13, color: "#065f46", marginTop: 2 }}>Save your bill and show it at the counter.</div>
+                        </div>
+                        <div id="bill-card" style={{ background: "#fff", borderRadius: 16, padding: 16, boxShadow: "0 2px 14px rgba(0,0,0,.07)" }}>
+                            <div style={{ textAlign: "center", marginBottom: 10 }}>
+                                <div style={{ fontWeight: 800, fontSize: 16 }}>{shopName || document.title}</div>
+                                <div style={{ fontSize: 12, color: "#888" }}>{new Date(bl.date || Date.now()).toLocaleString()} · {bl.type || placedOrder.mode}</div>
+                                <div style={{ fontSize: 40, fontWeight: 900, letterSpacing: 2, lineHeight: 1.15 }}>{num}</div>
+                                <div style={{ fontSize: 12, color: "#888" }}>Order #{placedOrder.orderId}</div>
+                            </div>
+                            {bl.items.map((i, k) => <div key={k} style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "3px 0", color: Number(i.p) < 0 ? "#047857" : "#222", fontWeight: Number(i.p) < 0 ? 700 : 400 }}><span>{i.q}× {i.n}{i.x ? <small style={{ display: "block", color: "#7c3aed", fontWeight: 700 }}>+ {i.x}</small> : null}</span><span>{Number(i.p) < 0 ? "−" : ""}{currency}{Math.abs(i.q * i.p).toLocaleString()}</span></div>)}
+                            {(() => { const sum = bl.items.reduce((a, i) => a + i.q * i.p, 0), ex = Number(bl.total) - sum; return ex > 0.009 ? <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, marginTop: 4 }}><span>Delivery / other</span><span>{currency}{ex.toLocaleString()}</span></div> : null; })()}
+                            <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, fontSize: 17, borderTop: "1px dashed #ccc", marginTop: 8, paddingTop: 8 }}><span>Total</span><span>{currency}{Number(bl.total).toLocaleString()}</span></div>
+                            <div style={{ fontSize: 12, color: "#888", marginTop: 6 }}>Final amount is confirmed at the counter.</div>
+                        </div>
+                        <button className="new-order-btn" style={{ marginTop: 14 }} onClick={savePdf}>⬇️ Save bill as PDF</button>
+                        <div style={{ fontSize: 12, color: "#888", textAlign: "center", margin: "8px 0 14px" }}>In the print window choose “Save as PDF” (or “Save to Files”).</div>
+                        <button className="new-order-btn" style={{ background: "#f1f1f1", color: "#222" }} onClick={() => { setCart({}); setScreen("menu"); }}>Place Another Order</button>
+                        <div style={{ fontSize: 12, color: "#888", textAlign: "center", marginTop: 12 }}>Sign in to follow your order live and earn rewards.</div>
+                    </div>
+                    {nav}
+                </div>
+            );
         }
         if (screen === "tracking") {
             if (!placedOrder) {
@@ -1431,6 +1479,7 @@ window.POS_DEALS = (() => {
                         </div>
                         <div className="checkout-section">
                             <h3>Items ({totalItems})</h3>
+                            {cartItems.length === 0 && <div style={{ color: "#888", padding: "10px 0" }}>Your order is empty. Tap ← to add something from the menu.</div>}
                             {cartItems.map(l => (
                                 <div key={l.key} className="checkout-item">
                                     <div>
@@ -1438,7 +1487,15 @@ window.POS_DEALS = (() => {
                                         {l.extras.length > 0 && <div style={{ fontSize: "12px", color: "#7c3aed", fontWeight: 700 }}>{exText(l)}</div>}
                                         <div className="checkout-item-qty">× {l.qty}</div>
                                     </div>
-                                    <div className="checkout-item-price">{currency}{(l.unit * l.qty).toLocaleString()}</div>
+                                    <div style={{ textAlign: "right" }}>
+                                        <div className="checkout-item-price">{currency}{(l.unit * l.qty).toLocaleString()}</div>
+                                        <div className="qty-control" style={{ marginTop: 6, justifyContent: "flex-end" }}>
+                                            <button className="qty-btn-sm" onClick={() => setQty(l.key, -1)}>−</button>
+                                            <span className="qty-num">{l.qty}</span>
+                                            <button className="qty-btn-sm filled" onClick={() => setQty(l.key, 1)}>+</button>
+                                            <button className="qty-btn-sm" title="Remove" aria-label="Remove item" onClick={() => setCart(c => { const { [l.key]: _, ...rest } = c; return rest; })} style={{ marginLeft: 8 }}>🗑</button>
+                                        </div>
+                                    </div>
                                 </div>
                             ))}
                         </div>
@@ -1464,7 +1521,7 @@ window.POS_DEALS = (() => {
                             <div className="totals-row total"><span>Total</span><span>{currency}{total.toLocaleString()}</span></div>
                             <div style={{ fontSize: "12.5px", color: "#6b7280", marginTop: "8px" }}>💵 {mode === "delivery" ? "Pay cash to the driver when your order arrives." : "Pay at the counter when you collect your order."}</div>
                         </div>
-                        <button className="place-order-btn" onClick={handlePlaceOrder} disabled={isSubmitting}>
+                        <button className="place-order-btn" onClick={handlePlaceOrder} disabled={isSubmitting || cartItems.length === 0}>
                             {isSubmitting ? "Sending to Kitchen..." : `Place Order · ${currency}${total.toLocaleString()}`}
                         </button>
                     </div>
