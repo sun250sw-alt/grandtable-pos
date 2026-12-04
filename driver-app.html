@@ -745,7 +745,7 @@ async function loadLiveDeliveries() {
     function build(d) {
       const o = ordRows.find(function(x) { return x.OrderID === d.OrderID; }) || {};
       let items = ["Food Package"];
-      try { items = JSON.parse(o.Items).filter(function(it){ return !it.isDeal; }).map(function(it){ return (it.qty || it.quantity) + "x " + (it.name || it.Name) + (Array.isArray(it.extras) && it.extras.length ? " (+ " + it.extras.map(function(x){ return x.name; }).join(", ") + ")" : ""); }); } catch(e) {}
+      try { items = JSON.parse(o.Items).filter(function(it){ return !it.isDeal; }).map(function(it){ return (it.qty || it.quantity) + "x " + (it.name || it.Name) + (Array.isArray(it.extras) && it.extras.length ? " (+ " + (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o.map(function(g){return (g.n>1?g.n+"× ":"")+g.name;}).join(", ");})(it.extras) + ")" : ""); }); } catch(e) {}
       if (!items.length) items = ["Food Package"];
       const addrRaw = d.CustomerAddress || o.CustomerAddress || "";
       const view = { CustomerAddress: addrRaw, Notes: o.Notes || "", CustomerPhone: o.CustomerPhone || "" };
