@@ -422,7 +422,8 @@
             const w = window.open("", "_blank"); if (!w) { alert("Allow pop-ups to print the stock list."); return; }
             const main = function (D) {
                 var by = {}; D.items.forEach(function (x) { by[x.id] = x; });
-                var S = { hz: D.hz, types: { raw: true, mix: true, direct: true }, sup: "", low: true, ov: {}, open: {}, all: false, mk: {} };
+                var S = { hz: D.hz, types: { raw: true, mix: true, direct: true }, sup: "", low: true, ov: {}, open: {}, all: false, mk: {}, basis: "both" };
+                var RE = function (x) { return S.basis === "forecast" ? 0 : x.re; };
                 var TN = { raw: "Raw ingredients — buy", mix: "Pre-mixes — make", direct: "Ready-to-sell items — buy" };
                 var HN = { tom: "tomorrow (" + D.wd + ")", wk: "the next 7 days", mo: "next month" };
                 var esc = function (t) { return String(t == null ? "" : t).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); };
@@ -430,12 +431,12 @@
                 function calc() {
                     var need = {}, make = {}, order = [], seen = {}, src = {};
                     function addSrc(id, n, q) { if (q > 0) (src[id] = src[id] || []).push({ n: n, q: q }); }
-                    D.items.forEach(function (x) { need[x.id] = S.ov[x.id] !== undefined ? 0 : (x.base[S.hz] || 0); if (S.ov[x.id] === undefined) addSrc(x.id, "dishes", need[x.id]); });
+                    D.items.forEach(function (x) { need[x.id] = S.ov[x.id] !== undefined || S.basis === "reorder" ? 0 : (x.base[S.hz] || 0); if (S.ov[x.id] === undefined) addSrc(x.id, "dishes", need[x.id]); });
                     function visit(m) { if (seen[m.id]) return; seen[m.id] = 1; m.comps.forEach(function (c) { var k = by[c.id]; if (k && k.type === "mix") visit(k); }); order.push(m); }
                     D.items.forEach(function (x) { if (x.type === "mix") visit(x); });
                     order.reverse().forEach(function (m) {
                         var n = S.ov[m.id] !== undefined ? S.ov[m.id] : need[m.id]; need[m.id] = n;
-                        var mk = S.mk[m.id] !== undefined ? S.mk[m.id] : Math.max(0, n + m.re - m.have); make[m.id] = mk;
+                        var mk = S.mk[m.id] !== undefined ? S.mk[m.id] : Math.max(0, n + RE(m) - m.have); make[m.id] = mk;
                         m.comps.forEach(function (c) { if (by[c.id]) { need[c.id] = (need[c.id] || 0) + mk * c.per; addSrc(c.id, m.name, mk * c.per); } });
                     });
                     D.items.forEach(function (x) { if (x.type !== "mix" && S.ov[x.id] !== undefined) { need[x.id] = S.ov[x.id]; src[x.id] = [{ n: "set by you", q: S.ov[x.id] }]; } });
@@ -445,14 +446,14 @@
                     var c = calc(), sups = {}; D.items.forEach(function (x) { if (x.supplier) sups[x.supplier] = 1; });
                     var h = '<div class="bar no-print"><b>Show</b> ';
                     ["tom", "wk", "mo"].forEach(function (k) { h += '<label class="chip"><input type="radio" name="hz" value="' + k + '"' + (S.hz === k ? " checked" : "") + '> ' + { tom: "Tomorrow", wk: "Next 7 days", mo: "Next month" }[k] + '</label>'; });
-                    h += ' &nbsp;|&nbsp; ';
+                    h += ' &nbsp;|&nbsp; <b>Based on</b> <select id="basis"><option value="both"' + (S.basis === "both" ? " selected" : "") + '>Forecast + reorder level</option><option value="forecast"' + (S.basis === "forecast" ? " selected" : "") + '>Forecast only</option><option value="reorder"' + (S.basis === "reorder" ? " selected" : "") + '>Reorder level only</option></select> &nbsp;|&nbsp; ';
                     ["raw", "mix", "direct"].forEach(function (k) { h += '<label class="chip"><input type="checkbox" data-type="' + k + '"' + (S.types[k] ? " checked" : "") + '> ' + { raw: "Raw", mix: "Pre-mixes", direct: "Ready-to-sell" }[k] + '</label>'; });
                     h += ' <select id="sup"><option value="">All suppliers</option>' + Object.keys(sups).sort().map(function (k) { return '<option' + (S.sup === k ? " selected" : "") + '>' + esc(k) + '</option>'; }).join("") + '</select>';
                     h += ' <label class="chip"><input type="checkbox" id="low"' + (S.low ? " checked" : "") + '> Only low stock (to buy / make)</label>';
                     h += ' <button id="exp">' + (S.all ? "▲ Collapse" : "▼ Expand") + ' pre-mixes</button> <button id="pr" style="float:right">🖨️ Print</button></div>';
                     h += '<h1>Stock to prepare for ' + HN[S.hz] + '</h1><p>Printed ' + D.printed + ' · based on past usage · "Needed" is the forecast (you can change it — pre-mix ingredients recalculate), "To buy / make" is what is missing from current stock (plus your reorder level, so you are not left empty). For pre-mixes you can also type the amount to make and the ingredients follow.</p>';
                     // one-page summary: every item once, total to buy, with where it is used
-                    var buyL = D.items.filter(function (x) { return x.type !== "mix" && (!S.sup || x.supplier === S.sup) && (c.need[x.id] || 0) + x.re > x.have; }).sort(function (a, b) { return (a.supplier || "~").localeCompare(b.supplier || "~") || a.name.localeCompare(b.name); });
+                    var buyL = D.items.filter(function (x) { return x.type !== "mix" && (!S.sup || x.supplier === S.sup) && (c.need[x.id] || 0) + RE(x) > x.have; }).sort(function (a, b) { return (a.supplier || "~").localeCompare(b.supplier || "~") || a.name.localeCompare(b.name); });
                     var mkL = D.items.filter(function (x) { return x.type === "mix" && (c.make[x.id] || 0) > 0; }).sort(function (a, b) { return a.name.localeCompare(b.name); });
                     if (buyL.length || mkL.length) {
                         h += '<div class="sum"><h2 style="margin-top:6px">🛒 Summary — buy &amp; make</h2>';
@@ -460,10 +461,10 @@
                         if (buyL.length) {
                             h += '<table><tr><th></th><th>Buy</th><th>Total to buy</th><th>Used for (total needed ' + "&rarr; minus in stock" + ')</th><th>Supplier</th></tr>';
                             buyL.forEach(function (x) {
-                                var n = c.need[x.id] || 0, buy = Math.ceil((n + x.re - x.have) * 10) / 10, parts = {};
+                                var n = c.need[x.id] || 0, buy = Math.ceil((n + RE(x) - x.have) * 10) / 10, parts = {};
                                 (c.src[x.id] || []).forEach(function (e) { parts[e.n] = (parts[e.n] || 0) + e.q; });
                                 var use = Object.keys(parts).map(function (k) { return esc(k) + ' ' + fq(parts[k]); }).join(' + ');
-                                h += '<tr class="need"><td>☐</td><td><b>' + esc(x.name) + '</b></td><td><b>' + fq(buy) + ' ' + esc(x.unit) + '</b></td><td>' + use + ' = ' + fq(n) + ' ' + esc(x.unit) + (x.re ? ' + ' + fq(x.re) + ' keep-in-stock' : '') + ' &minus; ' + fq(x.have) + ' in stock</td><td>' + esc(x.supplier) + '</td></tr>';
+                                h += '<tr class="need"><td>☐</td><td><b>' + esc(x.name) + '</b></td><td><b>' + fq(buy) + ' ' + esc(x.unit) + '</b></td><td>' + use + ' = ' + fq(n) + ' ' + esc(x.unit) + (RE(x) ? ' + ' + fq(RE(x)) + ' keep-in-stock' : '') + ' &minus; ' + fq(x.have) + ' in stock</td><td>' + esc(x.supplier) + '</td></tr>';
                             });
                             h += '</table>';
                         }
@@ -474,13 +475,13 @@
                         if (!S.types[t]) return;
                         var L = D.items.filter(function (x) {
                             if (x.type !== t) return false; if (S.sup && x.supplier !== S.sup) return false;
-                            var n = c.need[x.id] || 0; if (n <= 0 && S.ov[x.id] === undefined && S.mk[x.id] === undefined && x.have >= x.re) return false;
-                            return S.low ? (t === "mix" ? c.make[x.id] > 0 : n + x.re > x.have) : true;
+                            var n = c.need[x.id] || 0; if (n <= 0 && S.ov[x.id] === undefined && S.mk[x.id] === undefined && x.have >= RE(x)) return false;
+                            return S.low ? (t === "mix" ? c.make[x.id] > 0 : n + RE(x) > x.have) : true;
                         }).sort(function (a, b) { return a.name.localeCompare(b.name); });
                         if (!L.length) return; any = true;
                         h += '<h2>' + TN[t] + '</h2><table><tr><th></th><th>Item</th><th>Needed</th><th>In stock</th><th>' + (t === "mix" ? "To make" : "To buy") + '</th>' + (t === "mix" ? "" : "<th>Supplier</th>") + '</tr>';
                         L.forEach(function (x) {
-                            var n = c.need[x.id] || 0, short = t === "mix" ? (c.make[x.id] || 0) : Math.max(0, n + x.re - x.have), buy = short > 0 ? Math.ceil(short * 10) / 10 : 0, isOpen = t === "mix" && (S.all || S.open[x.id]);
+                            var n = c.need[x.id] || 0, short = t === "mix" ? (c.make[x.id] || 0) : Math.max(0, n + RE(x) - x.have), buy = short > 0 ? Math.ceil(short * 10) / 10 : 0, isOpen = t === "mix" && (S.all || S.open[x.id]);
                             h += '<tr class="' + (short > 0 ? "need" : "ok") + '"><td>' + (t === "mix" && x.comps.length ? '<span class="arr no-print" data-open="' + x.id + '">' + (isOpen ? "▼" : "▶") + '</span>' : "☐") + '</td><td>' + esc(x.name) + '</td>' +
                                 '<td><input type="number" min="0" step="any" data-need="' + x.id + '" value="' + fq(n) + '"' + (S.ov[x.id] !== undefined ? ' class="edited"' : '') + '> ' + esc(x.unit) + (S.ov[x.id] !== undefined ? ' <a class="no-print" data-reset="' + x.id + '">reset</a>' : '') + '</td>' +
                                 '<td>' + fq(x.have) + ' ' + esc(x.unit) + (x.have < x.re ? ' <span class="lowtag">LOW</span>' : '') + '</td><td>' + (t === "mix" ? '<input type="number" min="0" step="any" data-make="' + x.id + '" value="' + fq(short) + '"' + (S.mk[x.id] !== undefined ? ' class="edited"' : '') + '> ' + esc(x.unit) + (S.mk[x.id] !== undefined ? ' <a class="no-print" data-resetmk="' + x.id + '">reset</a>' : '') : '<b>' + (short > 0 ? fq(buy) + ' ' + esc(x.unit) : "enough") + '</b>') + '</td>' + (t === "mix" ? "" : '<td>' + esc(x.supplier) + '</td>') + '</tr>';
@@ -493,6 +494,7 @@
                     var q = function (s) { return Array.prototype.slice.call(document.querySelectorAll(s)); };
                     q('input[name=hz]').forEach(function (e) { e.onchange = function () { S.hz = e.value; render(); }; });
                     q('input[data-type]').forEach(function (e) { e.onchange = function () { S.types[e.getAttribute("data-type")] = e.checked; render(); }; });
+                    document.getElementById("basis").onchange = function () { S.basis = this.value; render(); };
                     document.getElementById("sup").onchange = function () { S.sup = this.value; render(); };
                     document.getElementById("low").onchange = function () { S.low = this.checked; render(); };
                     document.getElementById("exp").onclick = function () { S.all = !S.all; render(); };
