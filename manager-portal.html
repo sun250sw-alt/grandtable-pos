@@ -414,7 +414,7 @@
             const items = (stock || []).map(it => {
                 const t = it.Category || "raw", full = byId[it.ItemID] || it;
                 const row = rows.find(r => r.i.ItemID === it.ItemID);
-                return { id: it.ItemID, name: it.Name, unit: it.Unit || "", type: t, supplier: String(it.Supplier || "").trim(), have: parseFloat(it.Quantity) || 0,
+                return { id: it.ItemID, name: it.Name, unit: it.Unit || "", type: t, supplier: String(it.Supplier || "").trim(), have: parseFloat(it.Quantity) || 0, re: parseFloat(it.ReorderLevel) || 0,
                     base: { tom: row && row.p.tom || 0, wk: row && row.p.wk || 0, mo: row && row.p.mo || 0 },
                     comps: t === "mix" ? window.POS_COST.batchNeeds(full, 1, byId).map(x => ({ id: x.item.ItemID, per: x.qty })) : [] };
             });
@@ -422,7 +422,7 @@
             const w = window.open("", "_blank"); if (!w) { alert("Allow pop-ups to print the stock list."); return; }
             const main = function (D) {
                 var by = {}; D.items.forEach(function (x) { by[x.id] = x; });
-                var S = { hz: D.hz, types: { raw: true, mix: true, direct: true }, sup: "", low: true, ov: {}, open: {}, all: false };
+                var S = { hz: D.hz, types: { raw: true, mix: true, direct: true }, sup: "", low: true, ov: {}, open: {}, all: false, mk: {} };
                 var TN = { raw: "Raw ingredients — buy", mix: "Pre-mixes — make", direct: "Ready-to-sell items — buy" };
                 var HN = { tom: "tomorrow (" + D.wd + ")", wk: "the next 7 days", mo: "next month" };
                 var esc = function (t) { return String(t == null ? "" : t).replace(/[&<>"]/g, function (c) { return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]; }); };
@@ -435,7 +435,7 @@
                     D.items.forEach(function (x) { if (x.type === "mix") visit(x); });
                     order.reverse().forEach(function (m) {
                         var n = S.ov[m.id] !== undefined ? S.ov[m.id] : need[m.id]; need[m.id] = n;
-                        var mk = Math.max(0, n - m.have); make[m.id] = mk;
+                        var mk = S.mk[m.id] !== undefined ? S.mk[m.id] : Math.max(0, n + m.re - m.have); make[m.id] = mk;
                         m.comps.forEach(function (c) { if (by[c.id]) { need[c.id] = (need[c.id] || 0) + mk * c.per; addSrc(c.id, m.name, mk * c.per); } });
                     });
                     D.items.forEach(function (x) { if (x.type !== "mix" && S.ov[x.id] !== undefined) { need[x.id] = S.ov[x.id]; src[x.id] = [{ n: "set by you", q: S.ov[x.id] }]; } });
@@ -450,9 +450,9 @@
                     h += ' <select id="sup"><option value="">All suppliers</option>' + Object.keys(sups).sort().map(function (k) { return '<option' + (S.sup === k ? " selected" : "") + '>' + esc(k) + '</option>'; }).join("") + '</select>';
                     h += ' <label class="chip"><input type="checkbox" id="low"' + (S.low ? " checked" : "") + '> Only low stock (to buy / make)</label>';
                     h += ' <button id="exp">' + (S.all ? "▲ Collapse" : "▼ Expand") + ' pre-mixes</button> <button id="pr" style="float:right">🖨️ Print</button></div>';
-                    h += '<h1>Stock to prepare for ' + HN[S.hz] + '</h1><p>Printed ' + D.printed + ' · based on past usage · "Needed" is the forecast (you can change it — pre-mix ingredients recalculate), "To buy / make" is what is missing from current stock.</p>';
+                    h += '<h1>Stock to prepare for ' + HN[S.hz] + '</h1><p>Printed ' + D.printed + ' · based on past usage · "Needed" is the forecast (you can change it — pre-mix ingredients recalculate), "To buy / make" is what is missing from current stock (plus your reorder level, so you are not left empty). For pre-mixes you can also type the amount to make and the ingredients follow.</p>';
                     // one-page summary: every item once, total to buy, with where it is used
-                    var buyL = D.items.filter(function (x) { return x.type !== "mix" && (!S.sup || x.supplier === S.sup) && (c.need[x.id] || 0) > x.have; }).sort(function (a, b) { return (a.supplier || "~").localeCompare(b.supplier || "~") || a.name.localeCompare(b.name); });
+                    var buyL = D.items.filter(function (x) { return x.type !== "mix" && (!S.sup || x.supplier === S.sup) && (c.need[x.id] || 0) + x.re > x.have; }).sort(function (a, b) { return (a.supplier || "~").localeCompare(b.supplier || "~") || a.name.localeCompare(b.name); });
                     var mkL = D.items.filter(function (x) { return x.type === "mix" && (c.make[x.id] || 0) > 0; }).sort(function (a, b) { return a.name.localeCompare(b.name); });
                     if (buyL.length || mkL.length) {
                         h += '<div class="sum"><h2 style="margin-top:6px">🛒 Summary — buy &amp; make</h2>';
@@ -460,10 +460,10 @@
                         if (buyL.length) {
                             h += '<table><tr><th></th><th>Buy</th><th>Total to buy</th><th>Used for (total needed ' + "&rarr; minus in stock" + ')</th><th>Supplier</th></tr>';
                             buyL.forEach(function (x) {
-                                var n = c.need[x.id], buy = Math.ceil((n - x.have) * 10) / 10, parts = {};
+                                var n = c.need[x.id] || 0, buy = Math.ceil((n + x.re - x.have) * 10) / 10, parts = {};
                                 (c.src[x.id] || []).forEach(function (e) { parts[e.n] = (parts[e.n] || 0) + e.q; });
                                 var use = Object.keys(parts).map(function (k) { return esc(k) + ' ' + fq(parts[k]); }).join(' + ');
-                                h += '<tr class="need"><td>☐</td><td><b>' + esc(x.name) + '</b></td><td><b>' + fq(buy) + ' ' + esc(x.unit) + '</b></td><td>' + use + ' = ' + fq(n) + ' ' + esc(x.unit) + ' &minus; ' + fq(x.have) + ' in stock</td><td>' + esc(x.supplier) + '</td></tr>';
+                                h += '<tr class="need"><td>☐</td><td><b>' + esc(x.name) + '</b></td><td><b>' + fq(buy) + ' ' + esc(x.unit) + '</b></td><td>' + use + ' = ' + fq(n) + ' ' + esc(x.unit) + (x.re ? ' + ' + fq(x.re) + ' keep-in-stock' : '') + ' &minus; ' + fq(x.have) + ' in stock</td><td>' + esc(x.supplier) + '</td></tr>';
                             });
                             h += '</table>';
                         }
@@ -474,16 +474,16 @@
                         if (!S.types[t]) return;
                         var L = D.items.filter(function (x) {
                             if (x.type !== t) return false; if (S.sup && x.supplier !== S.sup) return false;
-                            var n = c.need[x.id] || 0; if (n <= 0 && S.ov[x.id] === undefined) return false;
-                            return S.low ? (t === "mix" ? c.make[x.id] > 0 : n > x.have) : true;
+                            var n = c.need[x.id] || 0; if (n <= 0 && S.ov[x.id] === undefined && S.mk[x.id] === undefined && x.have >= x.re) return false;
+                            return S.low ? (t === "mix" ? c.make[x.id] > 0 : n + x.re > x.have) : true;
                         }).sort(function (a, b) { return a.name.localeCompare(b.name); });
                         if (!L.length) return; any = true;
                         h += '<h2>' + TN[t] + '</h2><table><tr><th></th><th>Item</th><th>Needed</th><th>In stock</th><th>' + (t === "mix" ? "To make" : "To buy") + '</th>' + (t === "mix" ? "" : "<th>Supplier</th>") + '</tr>';
                         L.forEach(function (x) {
-                            var n = c.need[x.id] || 0, short = Math.max(0, n - x.have), buy = short > 0 ? Math.ceil(short * 10) / 10 : 0, isOpen = t === "mix" && (S.all || S.open[x.id]);
+                            var n = c.need[x.id] || 0, short = t === "mix" ? (c.make[x.id] || 0) : Math.max(0, n + x.re - x.have), buy = short > 0 ? Math.ceil(short * 10) / 10 : 0, isOpen = t === "mix" && (S.all || S.open[x.id]);
                             h += '<tr class="' + (short > 0 ? "need" : "ok") + '"><td>' + (t === "mix" && x.comps.length ? '<span class="arr no-print" data-open="' + x.id + '">' + (isOpen ? "▼" : "▶") + '</span>' : "☐") + '</td><td>' + esc(x.name) + '</td>' +
                                 '<td><input type="number" min="0" step="any" data-need="' + x.id + '" value="' + fq(n) + '"' + (S.ov[x.id] !== undefined ? ' class="edited"' : '') + '> ' + esc(x.unit) + (S.ov[x.id] !== undefined ? ' <a class="no-print" data-reset="' + x.id + '">reset</a>' : '') + '</td>' +
-                                '<td>' + fq(x.have) + ' ' + esc(x.unit) + '</td><td><b>' + (short > 0 ? fq(buy) + ' ' + esc(x.unit) : "enough") + '</b></td>' + (t === "mix" ? "" : '<td>' + esc(x.supplier) + '</td>') + '</tr>';
+                                '<td>' + fq(x.have) + ' ' + esc(x.unit) + (x.have < x.re ? ' <span class="lowtag">LOW</span>' : '') + '</td><td>' + (t === "mix" ? '<input type="number" min="0" step="any" data-make="' + x.id + '" value="' + fq(short) + '"' + (S.mk[x.id] !== undefined ? ' class="edited"' : '') + '> ' + esc(x.unit) + (S.mk[x.id] !== undefined ? ' <a class="no-print" data-resetmk="' + x.id + '">reset</a>' : '') : '<b>' + (short > 0 ? fq(buy) + ' ' + esc(x.unit) : "enough") + '</b>') + '</td>' + (t === "mix" ? "" : '<td>' + esc(x.supplier) + '</td>') + '</tr>';
                             if (isOpen) x.comps.forEach(function (cp) { var k = by[cp.id]; if (!k) return; h += '<tr class="sub"><td></td><td>↳ ' + esc(k.name) + '</td><td colspan="3">' + fq((c.make[x.id] || 0) * cp.per) + ' ' + esc(k.unit) + ' <span class="mut">for ' + fq(c.make[x.id] || 0) + ' ' + esc(x.unit) + ' to make</span></td>' + (t === "mix" ? "" : "<td></td>") + '</tr>'; });
                         });
                         h += '</table>';
@@ -499,11 +499,13 @@
                     document.getElementById("pr").onclick = function () { window.print(); };
                     q('[data-open]').forEach(function (e) { e.onclick = function () { var k = e.getAttribute("data-open"); S.open[k] = !(S.open[k] || S.all); S.all = false; render(); }; });
                     q('input[data-need]').forEach(function (e) { e.onchange = function () { var v = parseFloat(e.value); if (isNaN(v) || v < 0) return; S.ov[e.getAttribute("data-need")] = v; render(); }; });
+                    q('input[data-make]').forEach(function (e) { e.onchange = function () { var v = parseFloat(e.value); if (isNaN(v) || v < 0) return; S.mk[e.getAttribute("data-make")] = v; render(); }; });
+                    q('[data-resetmk]').forEach(function (e) { e.onclick = function () { delete S.mk[e.getAttribute("data-resetmk")]; render(); }; });
                     q('[data-reset]').forEach(function (e) { e.onclick = function () { delete S.ov[e.getAttribute("data-reset")]; render(); }; });
                 }
                 render();
             };
-            const css = "body{font-family:Arial,sans-serif;padding:24px;color:#111}h1{font-size:20px;margin:14px 0 2px}h2{font-size:15px;margin:20px 0 6px}p{margin:0;color:#555;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid #ccc;padding:6px 8px;text-align:left}th{background:#f1f1f1}tr.ok td{color:#888}td:first-child{width:24px;font-size:16px}div.sum{border:2px solid #111;border-radius:8px;padding:8px 12px 12px;margin:14px 0}tr.sub td{background:#fafbff;color:#444;font-size:12px}.mut{color:#999}.bar{background:#f4f5ff;border-radius:8px;padding:10px 12px;font-size:13px}.chip{margin-right:10px;white-space:nowrap}.bar button,.bar select{padding:5px 10px;margin-left:4px}.arr{cursor:pointer;color:#667eea}input[type=number]{width:78px;padding:3px 5px;border:1px solid #ccc;border-radius:5px}input.edited{border-color:#e67e22;background:#fff8ec}a[data-reset]{color:#e67e22;cursor:pointer;font-size:11px}@media print{.no-print{display:none!important}input[type=number]{border:none;background:none;width:auto;padding:0;font:inherit}}";
+            const css = "body{font-family:Arial,sans-serif;padding:24px;color:#111}h1{font-size:20px;margin:14px 0 2px}h2{font-size:15px;margin:20px 0 6px}p{margin:0;color:#555;font-size:13px}table{width:100%;border-collapse:collapse;font-size:13px}th,td{border-bottom:1px solid #ccc;padding:6px 8px;text-align:left}th{background:#f1f1f1}tr.ok td{color:#888}td:first-child{width:24px;font-size:16px}div.sum{border:2px solid #111;border-radius:8px;padding:8px 12px 12px;margin:14px 0}tr.sub td{background:#fafbff;color:#444;font-size:12px}.mut{color:#999}.lowtag{background:#fde2e2;color:#c0392b;font-size:10px;font-weight:700;border-radius:6px;padding:1px 5px}.bar{background:#f4f5ff;border-radius:8px;padding:10px 12px;font-size:13px}.chip{margin-right:10px;white-space:nowrap}.bar button,.bar select{padding:5px 10px;margin-left:4px}.arr{cursor:pointer;color:#667eea}input[type=number]{width:78px;padding:3px 5px;border:1px solid #ccc;border-radius:5px}input.edited{border-color:#e67e22;background:#fff8ec}a[data-reset]{color:#e67e22;cursor:pointer;font-size:11px}@media print{.no-print{display:none!important}input[type=number]{border:none;background:none;width:auto;padding:0;font:inherit}}";
             w.document.write("<!doctype html><html><head><meta charset='utf-8'><title>Stock to prepare</title><style>" + css + "</style></head><body><div id='app'></div><script>(" + main.toString() + ")(" + JSON.stringify(D).replace(/</g, "\\u003c") + ");<\/script></body></html>");
             w.document.close();
         };
