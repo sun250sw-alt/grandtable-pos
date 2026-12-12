@@ -54,7 +54,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
 
 /* MAP */
 #map-container{position:relative;width:100%;height:220px;background:#dbeafe;flex-shrink:0;}
-#gmap{width:100%;height:100%;}
+#gmap{width:100%;height:100%;z-index:0;}
 .map-eta{position:absolute;top:10px;right:10px;z-index:5;
   background:#1a1a2e;color:#fff;padding:6px 13px;border-radius:18px;
   font-size:12px;font-weight:700;box-shadow:0 2px 8px rgba(0,0,0,.3);}
@@ -282,27 +282,44 @@ function distHtml(o) {
   return '<div style="margin:8px 0 0;padding:8px 10px;background:#f0fdf4;border-radius:8px;font-size:13px;font-weight:700;color:#15803d">📏 ' +
     (d.approx ? '≈ ' : '') + d.km.toFixed(1) + ' km restaurant → customer · 💰 Rs. ' + payFor(d.km) + (d.approx ? ' (est.)' : '') + '</div>';
 }
-// Get exact road distance (restaurant -> customer) from Google Directions; needs the map loaded
+// Free map services: OpenStreetMap tiles (Leaflet), OSRM for road routes, Nominatim for addresses — no key needed
+var _geoCache = {}, _geoQ = [], _geoBusy = false;
+function geocodeAddr(addr, cb) {
+  if (_geoCache[addr] !== undefined) { cb(_geoCache[addr]); return; }
+  _geoQ.push({ addr: addr, cb: cb }); pumpGeo();
+}
+function pumpGeo() {
+  if (_geoBusy || !_geoQ.length) return;
+  _geoBusy = true; var t = _geoQ.shift();
+  fetch("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=lk&q=" + encodeURIComponent(t.addr))
+    .then(function(r){ return r.json(); })
+    .then(function(a){ var p = a && a[0] ? { lat: parseFloat(a[0].lat), lng: parseFloat(a[0].lon) } : null; _geoCache[t.addr] = p; t.cb(p); })
+    .catch(function(){ t.cb(null); })
+    .then(function(){ setTimeout(function(){ _geoBusy = false; pumpGeo(); }, 1100); });   // Nominatim fair use: 1 request / second
+}
+function osrmRoute(pts, cb) {      // pts: [{lat,lng}, ...] → cb(null | {km, min, line:[[lat,lng],…]})
+  var path = pts.map(function(p){ return p.lng + "," + p.lat; }).join(";");
+  fetch("https://router.project-osrm.org/route/v1/driving/" + path + "?overview=full&geometries=geojson")
+    .then(function(r){ return r.json(); })
+    .then(function(d){
+      if (!d || d.code !== "OK" || !d.routes[0]) { cb(null); return; }
+      var r = d.routes[0];
+      cb({ km: r.distance / 1000, min: r.duration / 60, line: r.geometry.coordinates.map(function(c){ return [c[1], c[0]]; }) });
+    }).catch(function(){ cb(null); });
+}
+// Road distance (restaurant -> customer)
 function resolveDistances() {
-  if (!APP.mapReady || !window.google) return;
   APP.orders.concat(APP.avail).forEach(function(o) {
     if (APP.km[o.id] != null || APP.kmBusy[o.id]) return;
     APP.kmBusy[o.id] = true;
     var done = function() {
       if (typeof o.cust.lat !== "number") { APP.kmBusy[o.id] = false; return; }
-      new google.maps.DirectionsService().route({
-        origin: { lat:o.rest.lat, lng:o.rest.lng }, destination: { lat:o.cust.lat, lng:o.cust.lng },
-        travelMode: google.maps.TravelMode.DRIVING
-      }, function(res, st) {
-        if (st === "OK") { APP.km[o.id] = res.routes[0].legs[0].distance.value / 1000; render(); }
-        else { APP.kmBusy[o.id] = false; }
+      osrmRoute([{ lat:o.rest.lat, lng:o.rest.lng }, { lat:o.cust.lat, lng:o.cust.lng }], function(r) {
+        if (r) { APP.km[o.id] = r.km; render(); } else { APP.kmBusy[o.id] = false; }
       });
     };
     if (typeof o.cust.lat === "number") done();
-    else new google.maps.Geocoder().geocode({ address: o.cust.addr + ", Sri Lanka" }, function(r, st) {
-      if (st === "OK" && r[0]) { o.cust.lat = r[0].geometry.location.lat(); o.cust.lng = r[0].geometry.location.lng(); }
-      done();
-    });
+    else geocodeAddr(o.cust.addr + ", Sri Lanka", function(p) { if (p) { o.cust.lat = p.lat; o.cust.lng = p.lng; } done(); });
   });
 }
 
@@ -348,54 +365,28 @@ function sendLocationToSheet() {
   }).catch(function(){});
 }
 
-// ── GOOGLE MAPS ───────────────────────────────────────────────
-function hasMapsKey() {
-  return typeof POS_CONFIG !== "undefined" &&
-         POS_CONFIG.MAPS_API_KEY &&
-         POS_CONFIG.MAPS_API_KEY !== "";
-}
-
-window.gm_authFailure = function() {
-  var el = document.getElementById("map-container");
-  if (el) el.innerHTML = '<div class="map-no-key"><div style="font-size:32px">🗺️</div><div>Google Maps key was rejected.<br>Use the Navigate buttons below instead.</div></div>';
-  APP.mapReady = false;
-};
+// ── MAP (OpenStreetMap via Leaflet — free, no API key) ─────────
+function hasMapsKey() { return true; }
 
 function loadMapsAPI() {
-  if (!hasMapsKey()) return;
-  var s = document.createElement("script");
-  s.src = "https://maps.googleapis.com/maps/api/js?key=" +
-          POS_CONFIG.MAPS_API_KEY + "&libraries=geometry,places&callback=mapsReady";
-  s.async = true; s.defer = true;
+  if (window.L) { window.mapsReady(); return; }
+  var c = document.createElement("link"); c.rel = "stylesheet"; c.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"; document.head.appendChild(c);
+  var s = document.createElement("script"); s.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+  s.onload = function() { window.mapsReady(); };
+  s.onerror = function() { var el = document.getElementById("map-container"); if (el) el.innerHTML = '<div class="map-no-key"><div style="font-size:32px">🗺️</div><div>Map could not load.<br>Use the Navigate buttons below instead.</div></div>'; };
   document.head.appendChild(s);
 }
 
 window.mapsReady = function() {
   var el = document.getElementById("gmap");
-  if (!el) return;
-
-  var center = APP.gps ? { lat: APP.gps.lat, lng: APP.gps.lng } : { lat: DEFAULT_REST_LAT, lng: DEFAULT_REST_LNG };
-
+  if (!el || !window.L) return;
+  var center = APP.gps ? [APP.gps.lat, APP.gps.lng] : [DEFAULT_REST_LAT, DEFAULT_REST_LNG];
   APP.mapEl = el;
-  APP.map = new google.maps.Map(el, {
-    zoom: 14, center: center, mapTypeId: "roadmap",
-    disableDefaultUI: true, zoomControl: true, gestureHandling: "greedy",
-    styles:[
-      { featureType:"poi",     elementType:"labels", stylers:[{visibility:"off"}] },
-      { featureType:"transit", elementType:"labels", stylers:[{visibility:"off"}] },
-    ]
-  });
-
-  APP.dirR = new google.maps.DirectionsRenderer({
-    map: APP.map, suppressMarkers: true,
-    polylineOptions: { strokeColor:"#667eea", strokeWeight:5, strokeOpacity:.85 }
-  });
-
+  APP.map = L.map(el, { zoomControl: true, attributionControl: true }).setView(center, 14);
+  L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }).addTo(APP.map);
+  APP.routeLayer = L.layerGroup().addTo(APP.map);
   APP.mapReady = true;
-
-  var loading = document.getElementById("map-loading");
-  if (loading) loading.remove();
-
+  var loading = document.getElementById("map-loading"); if (loading) loading.remove();
   if (APP.gps) placeDriverMarker();
   if (APP.orders.length) geocodeAndDrawRoute(APP.orders[0]);
   resolveDistances();
@@ -403,116 +394,49 @@ window.mapsReady = function() {
 
 function placeDriverMarker() {
   if (!APP.mapReady || !APP.gps) return;
-  var pos = { lat: APP.gps.lat, lng: APP.gps.lng };
-  if (APP.driverM) {
-    APP.driverM.setPosition(pos);
-  } else {
-    APP.driverM = new google.maps.Marker({
-      position: pos, map: APP.map, title: "Driver Position", zIndex: 10,
-      icon: { path: google.maps.SymbolPath.CIRCLE, scale: 10,
-              fillColor:"#4285F4", fillOpacity:1, strokeColor:"#fff", strokeWeight:3 }
-    });
-  }
+  var pos = [APP.gps.lat, APP.gps.lng];
+  if (APP.driverM) APP.driverM.setLatLng(pos);
+  else APP.driverM = L.circleMarker(pos, { radius: 9, color: "#fff", weight: 3, fillColor: "#4285F4", fillOpacity: 1 }).addTo(APP.map);
 }
 
-function updateDriverMarker() {
-  if (!APP.mapReady) return;
-  placeDriverMarker();
-}
+function updateDriverMarker() { if (APP.mapReady) placeDriverMarker(); }
 
 function geocodeAndDrawRoute(order) {
   if (!APP.mapReady || !order) return;
   if (typeof order.cust.lat === "number" && typeof order.cust.lng === "number") { drawRoute(order); return; }
-  var geocoder = new google.maps.Geocoder();
-  geocoder.geocode({ address: order.cust.addr + ", Sri Lanka" }, function(results, status) {
-    if (status === "OK" && results[0]) {
-      order.cust.lat = results[0].geometry.location.lat();
-      order.cust.lng = results[0].geometry.location.lng();
-      drawRoute(order);
-    } else {
-      var etaEl = document.getElementById("map-eta");
-      if (etaEl) etaEl.textContent = "Address not found on map — use Navigate";
-    }
+  geocodeAddr(order.cust.addr + ", Sri Lanka", function(p) {
+    if (p) { order.cust.lat = p.lat; order.cust.lng = p.lng; drawRoute(order); }
+    else { var etaEl = document.getElementById("map-eta"); if (etaEl) etaEl.textContent = "Address not found on map — use Navigate"; }
   });
 }
 
-var _extraMarkers = [];
+function pinIcon(color, letter) {
+  return L.divIcon({ className: "", iconSize: [28, 28], iconAnchor: [14, 14],
+    html: '<div style="width:28px;height:28px;border-radius:50%;background:' + color + ';border:2px solid #fff;box-shadow:0 1px 4px rgba(0,0,0,.4);color:#fff;font:700 12px Arial;display:flex;align-items:center;justify-content:center">' + letter + '</div>' });
+}
+
 function drawRoute(order) {
-  if (!APP.mapReady || !order) return;
-
-  _extraMarkers.forEach(function(m){ m.setMap(null); });
-  _extraMarkers = [];
-
-  // Plot 1: Driver Location
-  var driverPos = APP.gps
-    ? { lat: APP.gps.lat, lng: APP.gps.lng }
-    : { lat: order.rest.lat, lng: order.rest.lng };
-
-  // Plot 2: Restaurant Location
-  var restPos = { lat: order.rest.lat, lng: order.rest.lng };
-
-  // Plot 3: Customer Location
-  var custPos = { lat: order.cust.lat, lng: order.cust.lng };
-
-  var origin      = driverPos;
-  var destination = custPos;
-  var waypoints   = [];
-
-  if (order.status === "pickup") {
-    waypoints = [{ location: restPos, stopover:true }];
-  }
-
-  new google.maps.DirectionsService().route({
-    origin: origin,
-    destination: destination,
-    waypoints: waypoints,
-    travelMode: google.maps.TravelMode.DRIVING,
-  }, function(result, status) {
-    if (status !== "OK") { console.warn("Directions API error:", status); return; }
-    APP.dirR.setDirections(result);
-
-    var leg   = result.routes[0].legs[0];
-    var totalDur = result.routes[0].legs.reduce(function(sm,l){ return sm + l.duration.value; }, 0);
-    var totalKm0 = result.routes[0].legs.reduce(function(sm,l){ return sm + l.distance.value; }, 0) / 1000;
-    APP.eta = "Route " + totalKm0.toFixed(1) + " km · ETA " + Math.max(1, Math.round(totalDur/60)) + " min";
-    var etaEl = document.getElementById("map-eta");
-    if (etaEl) etaEl.textContent = APP.eta;
-
-    var totalM = result.routes[0].legs.reduce(function(s,l){ return s+l.distance.value; }, 0);
-    APP.earn.km = (totalM/1000).toFixed(1);
-    var kmEl = document.getElementById("st-km");
-    if (kmEl) kmEl.textContent = APP.earn.km + " km";
-
-    // Restaurant pin (Red marker with 'R')
-    _extraMarkers.push(new google.maps.Marker({
-      position: restPos,
-      map: APP.map, title: order.rest.name, zIndex:5,
-      icon: {
-        path: "M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7z",
-        fillColor:"#e74c3c", fillOpacity:1, strokeColor:"#fff", strokeWeight:1,
-        scale:1.6, anchor: new google.maps.Point(12,22)
-      },
-      label:{ text:"R", color:"#fff", fontSize:"11px", fontWeight:"bold" }
-    }));
-
-    // Customer pin (Green marker with 'C')
-    _extraMarkers.push(new google.maps.Marker({
-      position: custPos,
-      map: APP.map, title: order.cust.name, zIndex:5,
-      icon: {
-        path: "M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7z",
-        fillColor:"#27ae60", fillOpacity:1, strokeColor:"#fff", strokeWeight:1,
-        scale:1.6, anchor: new google.maps.Point(12,22)
-      },
-      label:{ text:"C", color:"#fff", fontSize:"11px", fontWeight:"bold" }
-    }));
+  if (!APP.mapReady || !order || typeof order.cust.lat !== "number") return;
+  var driverPos = APP.gps ? { lat: APP.gps.lat, lng: APP.gps.lng } : { lat: order.rest.lat, lng: order.rest.lng };
+  var restPos = { lat: order.rest.lat, lng: order.rest.lng }, custPos = { lat: order.cust.lat, lng: order.cust.lng };
+  var pts = order.status === "pickup" ? [driverPos, restPos, custPos] : [driverPos, custPos];
+  osrmRoute(pts, function(r) {
+    if (!r) { console.warn("Route service unavailable"); return; }
+    APP.routeLayer.clearLayers();
+    var line = L.polyline(r.line, { color: "#667eea", weight: 5, opacity: .85 }).addTo(APP.routeLayer);
+    L.marker([restPos.lat, restPos.lng], { icon: pinIcon("#e74c3c", "R"), title: order.rest.name }).addTo(APP.routeLayer);
+    L.marker([custPos.lat, custPos.lng], { icon: pinIcon("#27ae60", "C"), title: order.cust.name }).addTo(APP.routeLayer);
+    try { APP.map.fitBounds(line.getBounds(), { padding: [30, 30] }); } catch (e) {}
+    APP.eta = "Route " + r.km.toFixed(1) + " km · ETA " + Math.max(1, Math.round(r.min)) + " min";
+    var etaEl = document.getElementById("map-eta"); if (etaEl) etaEl.textContent = APP.eta;
+    APP.earn.km = r.km.toFixed(1);
+    var kmEl = document.getElementById("st-km"); if (kmEl) kmEl.textContent = APP.earn.km + " km";
   });
 }
 
 function recenterMap() {
   if (!APP.map || !APP.gps) return;
-  APP.map.panTo({ lat: APP.gps.lat, lng: APP.gps.lng });
-  APP.map.setZoom(15);
+  APP.map.setView([APP.gps.lat, APP.gps.lng], 15);
 }
 
 function openGoogleMaps(addr) {
@@ -576,8 +500,9 @@ function render() {
     var ph = document.getElementById("gmap");
     if (ph && APP.mapEl && ph !== APP.mapEl) {
       ph.parentNode.replaceChild(APP.mapEl, ph);
-      if (window.google && APP.map) google.maps.event.trigger(APP.map, "resize");
+      if (window.L && APP.map) setTimeout(function(){ APP.map.invalidateSize(); }, 50);
     }
+    if (!APP.mapReady && window.L && document.getElementById("gmap")) window.mapsReady();
     var etaEl = document.getElementById("map-eta");
     if (etaEl && APP.eta) etaEl.textContent = APP.eta;
     return;
