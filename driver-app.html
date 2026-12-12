@@ -159,7 +159,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
         <div class="d-avatar" id="hdr-av">?</div>
         <div>
           <div class="d-name"   id="hdr-name">Loading…</div>
-          <div class="d-vehicle" id="hdr-veh">🚗</div>
+          <div class="d-vehicle" id="hdr-veh" style="font-size:12px;color:rgba(255,255,255,.75)">🚗</div>
         </div>
       </div>
       <div id="user-badge" style="display:flex;align-items:center;gap:6px;"></div>
@@ -170,7 +170,7 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
   <div class="stats-strip">
     <div class="stat-s"><div class="stat-s-val" id="st-earn" style="color:#27ae60">Rs.0</div><div class="stat-s-lbl">Earnings</div></div>
     <div class="stat-s"><div class="stat-s-val" id="st-del">0</div><div class="stat-s-lbl">Delivered</div></div>
-    <div class="stat-s"><div class="stat-s-val" id="st-km">—</div><div class="stat-s-lbl">Distance</div></div>
+    <div class="stat-s"><div class="stat-s-val" id="st-km">—</div><div class="stat-s-lbl">Km today</div></div>
     <div class="stat-s"><div class="stat-s-val" id="st-rate" style="color:#f39c12">⭐ —</div><div class="stat-s-lbl">Rating</div></div>
   </div>
 
@@ -324,6 +324,32 @@ function resolveDistances() {
 }
 
 // ── GPS ───────────────────────────────────────────────────────
+function showVehicle() {
+  var v = document.getElementById("hdr-veh"); if (!v || !APP.drv) return;
+  var t = [APP.drv.veh, APP.drv.plt].filter(Boolean).join(" · ");
+  v.textContent = "🚗 " + (t || "Vehicle details not added");
+}
+
+// ── today's distance (GPS), kept on this phone per day ──
+function kmKey() { var d = new Date(); return "drv_km_" + ((APP.session && APP.session.email) || "x") + "_" + d.getFullYear() + "-" + (d.getMonth()+1) + "-" + d.getDate(); }
+function hav(a, b) {
+  var R = 6371, r = Math.PI / 180, dl = (b.lat - a.lat) * r, dg = (b.lng - a.lng) * r;
+  var x = Math.sin(dl/2)*Math.sin(dl/2) + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dg/2)*Math.sin(dg/2);
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+function showKm() { var el = document.getElementById("st-km"); if (el) el.textContent = (APP.todayKm || 0).toFixed(1) + " km"; }
+function trackKm(p) {
+  if (APP.todayKm == null) { try { APP.todayKm = parseFloat(localStorage.getItem(kmKey())) || 0; } catch (e) { APP.todayKm = 0; } }
+  if (APP.lastKmPos && p.acc <= 150) {
+    var d = hav(APP.lastKmPos, p);
+    if (d >= Math.max(0.03, p.acc / 2000) && d < 5) {          // ignore GPS jitter and jumps
+      APP.todayKm += d; APP.lastKmPos = { lat: p.lat, lng: p.lng };
+      try { localStorage.setItem(kmKey(), String(APP.todayKm)); } catch (e) {}
+    }
+  } else if (!APP.lastKmPos && p.acc <= 150) APP.lastKmPos = { lat: p.lat, lng: p.lng };
+  showKm();
+}
+
 function startGPS() {
   if (!navigator.geolocation) { setGPSBar(null, "GPS not supported"); return; }
   if (window.isSecureContext === false) { setGPSBar(null, "GPS needs https — open the online driver link"); return; }
@@ -331,6 +357,7 @@ function startGPS() {
     function(pos) {
       APP.gps = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy };
       setGPSBar(pos.coords.accuracy);
+      trackKm(APP.gps);
       updateDriverMarker();
       sendLocationToSheet();
     },
@@ -452,8 +479,6 @@ function drawRoute(order) {
     try { APP.map.fitBounds(line.getBounds(), { padding: [30, 30] }); } catch (e) {}
     APP.eta = "Route " + r.km.toFixed(1) + " km · ETA " + Math.max(1, Math.round(r.min)) + " min";
     var etaEl = document.getElementById("map-eta"); if (etaEl) etaEl.textContent = APP.eta;
-    APP.earn.km = r.km.toFixed(1);
-    var kmEl = document.getElementById("st-km"); if (kmEl) kmEl.textContent = APP.earn.km + " km";
   });
 }
 
@@ -560,8 +585,15 @@ function renderOrders() {
   return mapHtml + '<div class="orders-wrap">' + cardsHtml + availHtml + '</div>';
 }
 
+function selectAvail(id) {
+  var o = APP.avail.filter(function(x){ return x.deliveryId === id; })[0]; if (!o) return;
+  APP.selAvail = id; render();
+  geocodeAndDrawRoute(o);
+  var m = document.getElementById("map-container") || document.getElementById("gmap"); if (m && m.scrollIntoView) m.scrollIntoView({ behavior: "smooth", block: "start" });
+}
 function availCardHtml(o) {
-  return '<div class="order-card">' +
+  var sel = APP.selAvail === o.deliveryId;
+  return '<div class="order-card" onclick="selectAvail(\'' + o.deliveryId + '\')" style="cursor:pointer;' + (sel ? 'outline:3px solid #667eea;' : '') + '">' +
     '<div class="oc-header"><div><div class="oc-id">' + esc(o.id) + '</div><div class="oc-time">' + esc(o.time) + '</div></div>' +
     '<span class="status-chip chip-pickup">🆕 Unassigned</span></div>' +
     '<div class="oc-route"><div class="route-pt"><div class="rp-icon rp-cust">📍</div><div>' +
@@ -569,7 +601,8 @@ function availCardHtml(o) {
     '<div class="rp-sub">' + esc(o.cust.addr) + '</div></div></div></div>' +
     distHtml(o) +
     '<div class="oc-footer"><div class="oc-items">' + esc(o.items.length + (o.items.length === 1 ? ' item' : ' items')) + '</div><div class="oc-val">💵 Collect Rs.' + o.val.toFixed(2) + '</div></div>' +
-    '<div class="oc-actions"><button class="act-btn btn-pickup" onclick="claimDelivery(\'' + o.deliveryId + '\')">🙋 Accept this delivery</button></div></div>';
+    '<div class="oc-actions"><button class="act-btn btn-pickup" onclick="event.stopPropagation();claimDelivery(\'' + o.deliveryId + '\')">🙋 Accept this delivery</button></div>' +
+    (sel ? '<div style="text-align:center;font-size:11px;color:#667eea;padding:0 0 10px">📍 Route shown on the map · tap Accept to take it</div>' : '<div style="text-align:center;font-size:11px;color:#999;padding:0 0 10px">Tap card to see it on the map</div>') + '</div>';
 }
 
 function esc(t) { return String(t == null ? "" : t).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
@@ -639,6 +672,14 @@ async function loadLiveDeliveries() {
     if (_la && _ln) _set(_la, _ln);
     else if (_ad) geocodeAddr(_ad, function(p) { if (p) _set(p.lat, p.lng); });   // no pin saved → find the saved address on the map
   } catch (e) { console.warn("Could not read restaurant location:", e); }
+
+  try {
+    if (!APP.drvLoaded) {
+      var _dr = await api.getRows("Drivers"), _em = String(APP.session && APP.session.email || "").toLowerCase();
+      var _me = _dr.find(function(x){ return String(x.Email || "").toLowerCase() === _em; });
+      if (_me) { APP.drvLoaded = true; APP.drv = { veh: _me.Vehicle || "", plt: _me.Plate || _me.PlateNumber || "" }; showVehicle(); var _rt = parseFloat(_me.Rating); var _re = document.getElementById("st-rate"); if (_re && _rt) _re.textContent = "⭐ " + _rt.toFixed(1); }
+    }
+  } catch (e) {}
 
   try {
     // 1. Fetch live Deliveries, Orders, and Settings from Sheets
@@ -833,7 +874,7 @@ function showNotification(msg) {
         var vehEl = document.getElementById("hdr-veh");
         if (avatarEl) avatarEl.textContent = name.charAt(0).toUpperCase();
         if (nameEl) nameEl.textContent = name;
-        if (vehEl) vehEl.textContent = "🚗 " + veh + (plt ? " · " + plt : "");
+        APP.drv = { veh: (veh === "Vehicle" ? "" : veh), plt: plt }; showVehicle();
 
         var rt = session && session.driverData && parseFloat(session.driverData.Rating);
         var rEl = document.getElementById("st-rate");
@@ -846,7 +887,7 @@ function showNotification(msg) {
 
         setTimeout(function() {
           if (typeof POS_AUTH.renderUtilBar === "function") {
-            POS_AUTH.renderUtilBar("user-badge", "driver-app");
+            var ub = document.getElementById("user-badge"); if (ub) ub.innerHTML = '<button onclick="POS_AUTH.signOut()" style="background:rgba(255,255,255,.1);border:none;color:rgba(255,255,255,.6);padding:5px 12px;border-radius:8px;font-size:11px;cursor:pointer;">Sign out</button>';
           }
         }, 500);
       },
