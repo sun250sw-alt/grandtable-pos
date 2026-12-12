@@ -195,11 +195,12 @@ window.POS_GAPI = (() => {
     _tokenClient.requestAccessToken({ prompt: "" });
   }
 
-  function signOut() {
+  function signOut(to) {
+    to = (typeof to === "string" && to) ? to : "index.html";
     if (LAN) {
       try { localStorage.removeItem("pos_lan_user"); } catch (e) {}
       _session = null;
-      window.location.href = "index.html";
+      window.location.href = to;
       return;
     }
     if (_accessToken) google.accounts.oauth2.revoke(_accessToken, () => {});
@@ -208,7 +209,7 @@ window.POS_GAPI = (() => {
     _sheetId     = null;
     _settings    = {};
     try { localStorage.removeItem(LS_SESSION); } catch(e) {}
-    window.location.href = "index.html";
+    window.location.href = to;
   }
 
   function _saveSession() {
@@ -1220,8 +1221,8 @@ window.POS_AUTH = (() => {
     });
   }
 
-  function signOut() {
-    POS_GAPI.signOut();
+  function signOut(to) {
+    POS_GAPI.signOut(to);
   }
 
   function renderBadge(containerId) {
