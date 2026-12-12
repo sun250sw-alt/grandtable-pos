@@ -2438,50 +2438,58 @@
         };
         const setPoint = (lat, lng, fillAddress) => {
             setForm(f => ({ ...f, lat: lat.toFixed(6), lng: lng.toFixed(6) }));
-            if (fillAddress && window.google && !formRef.current.address) {
-                new google.maps.Geocoder().geocode({ location: { lat, lng } }, (r, st) => {
-                    if (st === "OK" && r[0]) setForm(f => f.address ? f : { ...f, address: r[0].formatted_address });
-                });
+            if (fillAddress && !formRef.current.address) {
+                fetch("https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=" + lat + "&lon=" + lng).then(r => r.json())
+                    .then(d => { if (d && d.display_name) setForm(f => f.address ? f : { ...f, address: d.display_name }); }).catch(() => {});
             }
         };
+        // free map: OpenStreetMap tiles via Leaflet, Nominatim for search — no API key
         useEffect(() => {
             if (!showMap) return;
             let cancelled = false;
             const init = () => {
-                if (cancelled || !mapDiv.current || !window.google || !google.maps) return;
+                if (cancelled || !mapDiv.current || !window.L) return;
                 const f = formRef.current;
                 const has = parseFloat(f.lat) && parseFloat(f.lng);
-                const c = has ? { lat: parseFloat(f.lat), lng: parseFloat(f.lng) } : { lat: 6.9271, lng: 79.8612 };
-                const map = new google.maps.Map(mapDiv.current, { center: c, zoom: has ? 17 : 12, streetViewControl: false, mapTypeControl: true });
-                const marker = new google.maps.Marker({ position: c, map, draggable: true, visible: !!has, title: "Restaurant" });
-                map.addListener("click", e => { marker.setPosition(e.latLng); marker.setVisible(true); setPoint(e.latLng.lat(), e.latLng.lng(), true); });
-                marker.addListener("dragend", e => setPoint(e.latLng.lat(), e.latLng.lng(), true));
+                const c = has ? [parseFloat(f.lat), parseFloat(f.lng)] : [6.9271, 79.8612];
+                const map = L.map(mapDiv.current).setView(c, has ? 17 : 12);
+                L.tileLayer("https://tile.openstreetmap.org/{z}/{x}/{y}.png", { maxZoom: 19, attribution: "© OpenStreetMap contributors" }).addTo(map);
+                const marker = L.marker(c, { draggable: true, title: "Restaurant" });
+                if (has) marker.addTo(map);
+                map.on("click", e => { marker.setLatLng(e.latlng).addTo(map); setPoint(e.latlng.lat, e.latlng.lng, true); });
+                marker.on("dragend", () => { const l = marker.getLatLng(); setPoint(l.lat, l.lng, true); });
                 mapObj.current = map; markerObj.current = marker; setMapMsg("");
+                setTimeout(() => map.invalidateSize(), 100);
             };
-            if (window.google && google.maps) { init(); }
+            if (window.L) { init(); }
             else {
-                const key = (typeof POS_CONFIG !== "undefined" && POS_CONFIG.MAPS_API_KEY) || "";
-                if (!key) { setMapMsg("No Google Maps key in pos-config.js. Use the paste-link box instead."); return; }
-                window.gm_authFailure = () => setMapMsg("Google rejected the Maps key (check Maps JavaScript API + billing). Use the paste-link box instead.");
-                window.__mpMapsReady = init;
+                const css = document.createElement("link"); css.rel = "stylesheet"; css.href = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css"; document.head.appendChild(css);
                 const sc = document.createElement("script");
-                sc.src = "https://maps.googleapis.com/maps/api/js?key=" + key + "&callback=__mpMapsReady";
+                sc.src = "https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js";
+                sc.onload = init;
                 sc.onerror = () => setMapMsg("Map could not load (no internet?). Use the paste-link box instead.");
                 document.head.appendChild(sc);
                 setMapMsg("Loading map…");
             }
-            return () => { cancelled = true; };
+            return () => { cancelled = true; if (mapObj.current) { try { mapObj.current.remove(); } catch (e) {} mapObj.current = null; } };
         }, [showMap]);
         const searchPlace = () => {
             const q = (document.getElementById("mp-search") || {}).value;
-            if (!q || !window.google || !mapObj.current) return;
-            new google.maps.Geocoder().geocode({ address: q }, (r, st) => {
-                if (st !== "OK" || !r[0]) { alert("Place not found"); return; }
-                const l = r[0].geometry.location;
-                mapObj.current.setCenter(l); mapObj.current.setZoom(17);
-                markerObj.current.setPosition(l); markerObj.current.setVisible(true);
-                setPoint(l.lat(), l.lng(), true);
-            });
+            if (!q || !mapObj.current) return;
+            fetch("https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&countrycodes=lk&q=" + encodeURIComponent(q)).then(r => r.json()).then(a => {
+                if (!a || !a[0]) { alert("Place not found — try a nearby town or road name, or click the map."); return; }
+                const lat = parseFloat(a[0].lat), lng = parseFloat(a[0].lon);
+                mapObj.current.setView([lat, lng], 17); markerObj.current.setLatLng([lat, lng]).addTo(mapObj.current);
+                setPoint(lat, lng, true);
+            }).catch(() => alert("Search failed — check the internet connection."));
+        };
+        const useMyLocation = () => {
+            if (!navigator.geolocation) { alert("Location is not available on this device."); return; }
+            navigator.geolocation.getCurrentPosition(p => {
+                const lat = p.coords.latitude, lng = p.coords.longitude;
+                if (mapObj.current) { mapObj.current.setView([lat, lng], 17); markerObj.current.setLatLng([lat, lng]).addTo(mapObj.current); }
+                setPoint(lat, lng, true);
+            }, () => alert("Could not get your location — allow location access, or click the map."), { enableHighAccuracy: true, timeout: 15000 });
         };
 
         const handleSave = async () => {
@@ -2554,6 +2562,7 @@
                                 <div style={{ display: "flex", gap: "8px", marginBottom: "8px" }}>
                                     <input id="mp-search" placeholder="Search address or place…" style={{ flex: 1 }} onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); searchPlace(); } }} />
                                     <button className="btn btn-ghost" type="button" onClick={searchPlace}>Search</button>
+                                    <button className="btn btn-ghost" type="button" onClick={useMyLocation} title="Use this device's location (stand in the restaurant)">📍 I'm here</button>
                                 </div>
                                 <div ref={mapDiv} style={{ height: "320px", borderRadius: "12px", background: "#e5e7eb" }}></div>
                                 <div style={{ fontSize: "12px", color: mapMsg ? "#b45309" : "#6b7280", marginTop: "6px" }}>{mapMsg || "Click the map or drag the pin onto your restaurant, then press Save Settings."}</div>
