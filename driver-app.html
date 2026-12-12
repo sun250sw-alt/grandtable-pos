@@ -742,7 +742,7 @@ async function loadLiveDeliveries() {
     }
   } catch(e) {
     console.error("Live deliveries joining error:", e);
-    APP.diag = "Read error: " + (e && e.message || e); try { render(); } catch (x) {}
+    APP.diag = "Read error: " + ((e && e.result && e.result.error && (e.result.error.code + " " + e.result.error.message)) || (e && e.message) || JSON.stringify(e)) + " · sheet …" + String((api.getSheetId && api.getSheetId()) || "").slice(-6) + " · account " + (APP.session && APP.session.email); try { render(); } catch (x) {}
   }
 }
 
