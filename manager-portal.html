@@ -1845,6 +1845,7 @@
             await window.POS_GAPI.Staff.add({
               name: driverForm.name, email: driverForm.email, role: "Driver"
             });
+            driverAccess(driverForm.email, true);
             toast("✅ Driver approved successfully!");
             await load();
           } else {
@@ -1886,11 +1887,23 @@
          } catch(e) { alert("Failed to delete staff: " + e.message); }
       };
 
+      // share / un-share the online sheet with a driver's Gmail (laptop does it through Google)
+      const driverAccess = async (email, grant) => {
+        if (!email || !window.POS_IS_LAN) return;
+        try {
+          const r = await fetch((window.POS_LAN_BASE || "") + "/api/driver-access", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email, grant }) });
+          const j = await r.json();
+          if (j.success) toast(grant ? "🔓 Sheet access given to " + email : "🔒 Sheet access removed for " + email);
+          else alert((grant ? "Could not give " : "Could not remove ") + "sheet access for " + email + ":\n" + j.error + "\n\nYou can do it by hand: open the online sheet → Share.");
+        } catch (e) { alert("Could not reach the laptop server to change sheet access: " + e.message); }
+      };
+
       const handleDeleteDriver = async (driverId, email) => {
          if (!confirm("Are you sure you want to remove this driver from the database?")) return;
          try {
              if (window.POS_GAPI && window.POS_GAPI.getSheetId()) {
                  await window.POS_GAPI.deleteRow("Drivers", 0, driverId);
+                 driverAccess(email, false);
                  
                  const matchStaff = staffList.find(s => s.Email === email);
                  if (matchStaff) {
@@ -2017,6 +2030,7 @@
                               if (window.POS_GAPI && window.POS_GAPI.getSheetId()) {
                                 try {
                                   await window.POS_GAPI.updateRow("Drivers", 2, d.Email||d.email, {Approved: newVal});
+                                  driverAccess(d.Email||d.email, newVal);
                                   toast("✅ Driver approval updated!");
                                 } catch(e) { console.error("Revoke failed:", e); }
                               }
