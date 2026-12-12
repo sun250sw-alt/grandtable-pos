@@ -297,15 +297,22 @@ function pumpGeo() {
     .catch(function(){ t.cb(null); })
     .then(function(){ setTimeout(function(){ _geoBusy = false; pumpGeo(); }, 1100); });   // Nominatim fair use: 1 request / second
 }
-function osrmRoute(pts, cb) {      // pts: [{lat,lng}, ...] → cb(null | {km, min, line:[[lat,lng],…]})
+var OSRM_HOSTS = ["https://router.project-osrm.org/route/v1/driving/", "https://routing.openstreetmap.de/routed-car/route/v1/driving/"];
+function osrmRoute(pts, cb) {      // pts: [{lat,lng}, ...] → cb(null | {km, min, line:[[lat,lng],…]}); tries two free routing servers
   var path = pts.map(function(p){ return p.lng + "," + p.lat; }).join(";");
-  fetch("https://router.project-osrm.org/route/v1/driving/" + path + "?overview=full&geometries=geojson")
-    .then(function(r){ return r.json(); })
-    .then(function(d){
-      if (!d || d.code !== "OK" || !d.routes[0]) { cb(null); return; }
-      var r = d.routes[0];
-      cb({ km: r.distance / 1000, min: r.duration / 60, line: r.geometry.coordinates.map(function(c){ return [c[1], c[0]]; }) });
-    }).catch(function(){ cb(null); });
+  function tryHost(i) {
+    if (i >= OSRM_HOSTS.length) { cb(null); return; }
+    var ctl = window.AbortController ? new AbortController() : null, tm = setTimeout(function(){ if (ctl) ctl.abort(); }, 8000);
+    fetch(OSRM_HOSTS[i] + path + "?overview=full&geometries=geojson", ctl ? { signal: ctl.signal } : {})
+      .then(function(r){ return r.json(); })
+      .then(function(d){
+        clearTimeout(tm);
+        if (!d || d.code !== "OK" || !d.routes || !d.routes[0]) { tryHost(i + 1); return; }
+        var r = d.routes[0];
+        cb({ km: r.distance / 1000, min: r.duration / 60, line: r.geometry.coordinates.map(function(c){ return [c[1], c[0]]; }) });
+      }).catch(function(){ clearTimeout(tm); tryHost(i + 1); });
+  }
+  tryHost(0);
 }
 // Road distance (restaurant -> customer)
 function resolveDistances() {
@@ -471,14 +478,22 @@ function drawRoute(order) {
   var driverPos = APP.gps ? { lat: APP.gps.lat, lng: APP.gps.lng } : { lat: order.rest.lat, lng: order.rest.lng };
   var restPos = { lat: order.rest.lat, lng: order.rest.lng }, custPos = { lat: order.cust.lat, lng: order.cust.lng };
   var pts = order.status === "pickup" ? [driverPos, restPos, custPos] : [driverPos, custPos];
-  osrmRoute(pts, function(r) {
-    if (!r) { console.warn("Route service unavailable"); return; }
+  function show(r, note) {
     APP.routeLayer.clearLayers();
-    var line = L.polyline(r.line, { color: "#667eea", weight: 5, opacity: .85 }).addTo(APP.routeLayer);
+    var line = L.polyline(r.line, { color: "#667eea", weight: 5, opacity: .85, dashArray: r.straight ? "8 8" : null }).addTo(APP.routeLayer);
     L.marker([custPos.lat, custPos.lng], { icon: pinIcon("#27ae60", "C"), title: order.cust.name }).addTo(APP.routeLayer);
     try { APP.map.fitBounds(line.getBounds(), { padding: [30, 30] }); } catch (e) {}
-    APP.eta = "Route " + r.km.toFixed(1) + " km · ETA " + Math.max(1, Math.round(r.min)) + " min";
+    APP.eta = (r.straight ? "Straight line " : "Route ") + r.km.toFixed(1) + " km" + (r.straight ? " (road route unavailable)" : " · ETA " + Math.max(1, Math.round(r.min)) + " min");
     var etaEl = document.getElementById("map-eta"); if (etaEl) etaEl.textContent = APP.eta;
+  }
+  osrmRoute(pts, function(r) {
+    if (r) { show(r); return; }
+    // the 3-point route (me → restaurant → customer) failed: try restaurant → customer, then a straight line
+    osrmRoute([restPos, custPos], function(r2) {
+      if (r2) { show(r2); return; }
+      var all = pts, km = 0; for (var k = 1; k < all.length; k++) km += hav(all[k-1], all[k]);
+      show({ straight: true, km: km, min: 0, line: all.map(function(p){ return [p.lat, p.lng]; }) });
+    });
   });
 }
 
