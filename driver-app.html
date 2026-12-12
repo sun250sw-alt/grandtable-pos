@@ -387,7 +387,8 @@ window.mapsReady = function() {
   APP.routeLayer = L.layerGroup().addTo(APP.map);
   APP.mapReady = true;
   var loading = document.getElementById("map-loading"); if (loading) loading.remove();
-  if (APP.gps) placeDriverMarker();
+  if (!APP.rest) APP.rest = { lat: DEFAULT_REST_LAT, lng: DEFAULT_REST_LNG, name: POS_CONFIG.RESTAURANT_NAME };
+  fitBase();
   if (APP.orders.length) geocodeAndDrawRoute(APP.orders[0]);
   resolveDistances();
 };
@@ -399,7 +400,24 @@ function placeDriverMarker() {
   else APP.driverM = L.circleMarker(pos, { radius: 9, color: "#fff", weight: 3, fillColor: "#4285F4", fillOpacity: 1 }).addTo(APP.map);
 }
 
-function updateDriverMarker() { if (APP.mapReady) placeDriverMarker(); }
+function updateDriverMarker() { if (APP.mapReady) { placeDriverMarker(); if (!APP.fitDone) fitBase(); } }
+
+// restaurant pin + driver dot are always on the map; with no active route the view frames both
+function placeRestMarker() {
+  if (!APP.mapReady || !APP.rest) return;
+  var pos = [APP.rest.lat, APP.rest.lng];
+  if (APP.restM) APP.restM.setLatLng(pos);
+  else APP.restM = L.marker(pos, { icon: pinIcon("#e74c3c", "R"), title: APP.rest.name || "Restaurant", zIndexOffset: 500 }).addTo(APP.map);
+}
+function fitBase() {
+  if (!APP.mapReady) return;
+  placeRestMarker(); placeDriverMarker();
+  if (APP.orders && APP.orders.length) return;            // an active order draws its own route
+  var pts = []; if (APP.rest) pts.push([APP.rest.lat, APP.rest.lng]); if (APP.gps) pts.push([APP.gps.lat, APP.gps.lng]);
+  if (!pts.length) return;
+  APP.fitDone = !!APP.gps;
+  if (pts.length === 1) APP.map.setView(pts[0], 15); else APP.map.fitBounds(L.latLngBounds(pts), { padding: [40, 40], maxZoom: 16 });
+}
 
 function geocodeAndDrawRoute(order) {
   if (!APP.mapReady || !order) return;
@@ -417,6 +435,7 @@ function pinIcon(color, letter) {
 
 function drawRoute(order) {
   if (!APP.mapReady || !order || typeof order.cust.lat !== "number") return;
+  APP.rest = { lat: order.rest.lat, lng: order.rest.lng, name: order.rest.name }; placeRestMarker();
   var driverPos = APP.gps ? { lat: APP.gps.lat, lng: APP.gps.lng } : { lat: order.rest.lat, lng: order.rest.lng };
   var restPos = { lat: order.rest.lat, lng: order.rest.lng }, custPos = { lat: order.cust.lat, lng: order.cust.lng };
   var pts = order.status === "pickup" ? [driverPos, restPos, custPos] : [driverPos, custPos];
@@ -424,7 +443,6 @@ function drawRoute(order) {
     if (!r) { console.warn("Route service unavailable"); return; }
     APP.routeLayer.clearLayers();
     var line = L.polyline(r.line, { color: "#667eea", weight: 5, opacity: .85 }).addTo(APP.routeLayer);
-    L.marker([restPos.lat, restPos.lng], { icon: pinIcon("#e74c3c", "R"), title: order.rest.name }).addTo(APP.routeLayer);
     L.marker([custPos.lat, custPos.lng], { icon: pinIcon("#27ae60", "C"), title: order.cust.name }).addTo(APP.routeLayer);
     try { APP.map.fitBounds(line.getBounds(), { padding: [30, 30] }); } catch (e) {}
     APP.eta = "Route " + r.km.toFixed(1) + " km · ETA " + Math.max(1, Math.round(r.min)) + " min";
@@ -628,6 +646,8 @@ async function loadLiveDeliveries() {
     var setRestLng  = setRows.find(s => s.Key === "restaurant_lng");
 
     if (setRestName) restName = setRestName.Value;
+    var _rl = (setRestLat && parseFloat(setRestLat.Value)) || DEFAULT_REST_LAT, _rg = (setRestLng && parseFloat(setRestLng.Value)) || DEFAULT_REST_LNG;
+    APP.rest = { lat: _rl, lng: _rg, name: restName }; if (APP.mapReady) { placeRestMarker(); if (!APP.fitDone) fitBase(); }
     if (setRestAddr) restAddr = setRestAddr.Value;
     if (setRestLat && parseFloat(setRestLat.Value)) restLat = parseFloat(setRestLat.Value);
     if (setRestLng && parseFloat(setRestLng.Value)) restLng = parseFloat(setRestLng.Value);
