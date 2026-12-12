@@ -549,7 +549,7 @@ function renderOrders() {
       '<div>Add <strong>MAPS_API_KEY</strong> to pos-config.js<br>to enable live route tracking</div></div></div>';
 
   var cardsHtml = APP.orders.length === 0
-    ? '<div class="center-state"><div class="cs-icon">🎉</div><div class="cs-title">' + (APP.avail.length ? 'No active delivery' : 'All Delivered!') + '</div><div class="cs-sub">' + (APP.avail.length ? 'Accept one from the list below ↓' : 'Waiting for new orders…') + '</div><div class="cs-sub" style="font-size:11px;margin-top:10px;opacity:.7">' + (APP.diag || "") + '</div></div>'
+    ? (APP.avail.length ? '' : '<div class="center-state"><div class="cs-icon">🎉</div><div class="cs-title">All Delivered!</div><div class="cs-sub">Waiting for new orders…</div>' + (/^Read error/.test(APP.diag || "") ? '<div class="cs-sub" style="font-size:11px;margin-top:10px;opacity:.7">' + (APP.diag || "") + '</div>' : '') + '</div>')
     : APP.orders.map(orderCardHtml).join("");
 
   var availHtml = APP.avail.length
