@@ -544,7 +544,7 @@ function renderOrders() {
       '<div>Add <strong>MAPS_API_KEY</strong> to pos-config.js<br>to enable live route tracking</div></div></div>';
 
   var cardsHtml = APP.orders.length === 0
-    ? '<div class="center-state"><div class="cs-icon">🎉</div><div class="cs-title">All Delivered!</div><div class="cs-sub">Waiting for new orders…</div></div>'
+    ? '<div class="center-state"><div class="cs-icon">🎉</div><div class="cs-title">All Delivered!</div><div class="cs-sub">Waiting for new orders…</div><div class="cs-sub" style="font-size:11px;margin-top:10px;opacity:.7">' + (APP.diag || "") + '</div></div>'
     : APP.orders.map(orderCardHtml).join("");
 
   var availHtml = APP.avail.length
@@ -643,6 +643,7 @@ async function loadLiveDeliveries() {
       api.getRows("Settings")
     ]);
 
+    try { APP.diag = "Sheet …" + String(api.getSheetId()).slice(-6) + " · " + delRows.length + " deliveries, " + delRows.filter(function(d){ return !d.DriverEmail; }).length + " unassigned · " + setRows.length + " settings · pin " + ((setRows.find(function(x){return x.Key==="restaurant_lat";})||{}).Value || "none"); } catch (e) {}
     // 2. Resolve dynamic Restaurant address and GPS coordinates
     var restName = POS_CONFIG.RESTAURANT_NAME;
     var restAddr = DEFAULT_REST_ADDR;
@@ -741,6 +742,7 @@ async function loadLiveDeliveries() {
     }
   } catch(e) {
     console.error("Live deliveries joining error:", e);
+    APP.diag = "Read error: " + (e && e.message || e); try { render(); } catch (x) {}
   }
 }
 
