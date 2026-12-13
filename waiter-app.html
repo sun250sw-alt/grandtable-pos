@@ -1623,6 +1623,18 @@
 
             // Active Takeaway Orders (counter sales, Table 0) — online orders have their own tab
             const isOnlineOrder = (o) => !!(window.POS_ORDER && POS_ORDER.isOnline(o));
+
+            // Staff escape hatch for orders the kitchen will never finish (old / no cooking items)
+            const forceOrderStatus = async (o, status) => {
+                const label = status === 'cancelled' ? 'CANCEL' : 'mark as COMPLETED';
+                if (!window.confirm(`${label} order #${o.OrderID || o.orderId}?`)) return;
+                try {
+                    await getPosApi().Orders.update({ orderId: o.OrderID || o.orderId, status });
+                    showNotification(status === 'cancelled' ? 'Order cancelled' : 'Order marked completed');
+                    setSelectedTakeawayOrder(null);
+                    loadData();
+                } catch (e) { showNotification('Failed: ' + e.message, 'error'); }
+            };
             const activeTakeawayOrders = liveOrders.filter(o => {
                 const tbl = parseInt(o.TableNumber || o.table || 0);
                 const st = (o.Status || o.status || "").toLowerCase();
@@ -1649,6 +1661,7 @@
                 }
                 seenOnlineRef.current = ids;
             }, [liveOrders]);
+
 
             // Currently focused active order
             const activeOrderInFocus = selectedTable 
@@ -2062,6 +2075,13 @@
                                                                 <div>📍 {POS_ORDER.address(activeOrderInFocus) || 'No address'} {POS_ORDER.mapLink(activeOrderInFocus) && <a href={POS_ORDER.mapLink(activeOrderInFocus)} target="_blank" rel="noreferrer">· Open map</a>}</div>
                                                             )}
                                                             {POS_ORDER.type(activeOrderInFocus) === 'pickup' && <div>🛍️ Customer collects at the counter</div>}
+                                                        </div>
+                                                    )}
+
+                                                    {onlineFocus && activeAppMode === 'till' && ["new", "preparing", "queued", "ready"].includes(ordStatus) && !isAwaitingDriverCash(activeOrderInFocus) && (
+                                                        <div style={{ display: 'flex', gap: 8, margin: '8px 0' }}>
+                                                            <button className="btn btn-ghost" style={{ flex: 1, fontSize: 12 }} onClick={() => forceOrderStatus(activeOrderInFocus, 'closed')}>✅ Mark as completed</button>
+                                                            <button className="btn btn-ghost" style={{ flex: 1, fontSize: 12, color: '#b91c1c' }} onClick={() => forceOrderStatus(activeOrderInFocus, 'cancelled')}>🚫 Cancel order</button>
                                                         </div>
                                                     )}
 
