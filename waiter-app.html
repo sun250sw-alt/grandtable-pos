@@ -146,9 +146,10 @@
             padding: 3px;
             border-radius: 9px;
             margin-bottom: 10px;
+            flex-wrap: wrap;
         }
         .lt-btn {
-            flex: 1;
+            flex: 1 1 45%;
             padding: 6px;
             border: none;
             border-radius: 7px;
@@ -168,6 +169,8 @@
 
         /* ONLINE ORDERS (Customer App) */
         .lt-btn.online-tab { color:#7c3aed; }
+        .lt-btn.cash-tab { color:#b45309; }
+        .lt-btn.cash-tab.has-cash { background:#f59e0b; color:white; }
         .lt-btn.online-tab.has-new { background:#a855f7; color:white; animation: onlinePulse 1.2s infinite; }
         @keyframes onlinePulse { 0%,100%{box-shadow:0 0 0 0 rgba(168,85,247,.6)} 50%{box-shadow:0 0 0 6px rgba(168,85,247,0)} }
         .takeaway-card.online { border-color:#c4b5fd; background:#faf5ff; }
@@ -838,7 +841,7 @@
             return st === "delivered" && !/PAID/i.test(String(o.Notes || o.notes || ""));
         }
 
-        function DriverCashModal({ orders, currency, staffName, shopName, onClose, onDone }) {
+        function DriverCashModal({ orders, currency, staffName, shopName, onClose, onDone, embedded }) {
             const [rows, setRows] = useState(null);
             const [keep, setKeep] = useState({});      // driver key -> driver keeps their delivery pay from the cash
             const [busy, setBusy] = useState("");
@@ -854,7 +857,7 @@
                 })();
             }, [orders.length]);
 
-            if (!rows) return <div className="modal-overlay"><div className="modal-card"><div className="modal-body" style={{ padding: 40, textAlign: "center" }}>Loading…</div></div></div>;
+            if (!rows) return embedded ? <div style={{ padding: 30, textAlign: "center", color: "#888" }}>Loading…</div> : <div className="modal-overlay"><div className="modal-card"><div className="modal-body" style={{ padding: 40, textAlign: "center" }}>Loading…</div></div></div>;
 
             const groups = {};
             orders.filter(isAwaitingDriverCash).forEach(o => {
@@ -898,14 +901,7 @@
                 setBusy("");
             };
 
-            return (
-                <div className="modal-overlay" onClick={onClose}>
-                    <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: 540 }}>
-                        <div className="modal-header">
-                            <div className="modal-title">💵 Cash from delivery drivers</div>
-                            <button className="modal-close" onClick={onClose}>✕</button>
-                        </div>
-                        <div className="modal-body">
+            const body = (<React.Fragment>
                             {msg && <div style={{ fontWeight: 700, fontSize: 13, marginBottom: 10, color: msg.startsWith("✅") ? "#15803d" : "#b91c1c" }}>{msg}</div>}
                             {list.length === 0 ? <div style={{ textAlign: "center", color: "#888", padding: 30 }}>No delivered orders are waiting for cash. 🎉</div> :
                                 list.map(g => (
@@ -927,7 +923,16 @@
                                         </button>
                                     </div>))}
                             <div style={{ fontSize: 11.5, color: "#9ca3af" }}>Receiving the cash settles those orders as paid (Cash) and they appear in today's Z-Read.</div>
+</React.Fragment>);
+            if (embedded) return <div style={{ padding: "2px 2px 10px" }}>{body}</div>;
+            return (
+                <div className="modal-overlay" onClick={onClose}>
+                    <div className="modal-card" onClick={e => e.stopPropagation()} style={{ maxWidth: 540 }}>
+                        <div className="modal-header">
+                            <div className="modal-title">💵 Cash from delivery drivers</div>
+                            <button className="modal-close" onClick={onClose}>✕</button>
                         </div>
+                        <div className="modal-body">{body}</div>
                     </div>
                 </div>
             );
@@ -1626,7 +1631,7 @@
             // Active ONLINE orders (Customer App: delivery + pickup)
             const activeOnlineOrders = liveOrders.filter(o => {
                 const st = (o.Status || o.status || "").toLowerCase();
-                return isOnlineOrder(o) && !["closed", "cancelled", "void"].includes(st);
+                return isOnlineOrder(o) && !isAwaitingDriverCash(o) && !["closed", "cancelled", "void"].includes(st);
             });
             const newOnlineCount = activeOnlineOrders.filter(o => (o.Status || "").toLowerCase() === "new").length;
             const listOrders = leftSidebarTab === 'online' ? activeOnlineOrders : activeTakeawayOrders;
@@ -1750,7 +1755,7 @@
                                 🛵 Delivery: {deliveryOn ? 'ON' : 'OFF'}
                             </button>
                             {activeAppMode === 'till' && (
-                                <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: liveOrders.some(isAwaitingDriverCash) ? 'rgba(124,58,237,0.95)' : 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.35)', fontWeight: 700 }} onClick={() => setShowDriverCash(true)}>
+                                <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: liveOrders.some(isAwaitingDriverCash) ? 'rgba(124,58,237,0.95)' : 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.35)', fontWeight: 700 }} onClick={() => { setLeftSidebarTab('drivercash'); setSelectedTable(null); setSelectedTakeawayOrder(null); }}>
                                     💵 Driver cash{liveOrders.filter(isAwaitingDriverCash).length ? ` (${liveOrders.filter(isAwaitingDriverCash).length})` : ''}
                                 </button>
                             )}
@@ -1773,7 +1778,7 @@
                         {/* ── COLUMN 1: LEFT SIDEBAR (2-COLUMN TABLE GRID / TAKEAWAYS) ── */}
                         <div className="panel">
                             <h2>
-                                <span>{leftSidebarTab === 'tables' ? '🪑 Floor Tables' : leftSidebarTab === 'online' ? '🌐 Online Orders' : '🥡 Takeaways'}</span>
+                                <span>{leftSidebarTab === 'tables' ? '🪑 Floor Tables' : leftSidebarTab === 'online' ? '🌐 Online Orders' : leftSidebarTab === 'drivercash' ? '💵 Driver cash' : '🥡 Takeaways'}</span>
                                 {activeAppMode === 'till' && (
                                     <button 
                                         className={`btn ${(!selectedTable && !selectedTakeawayOrder) ? 'btn-primary' : 'btn-ghost'}`} 
@@ -1805,10 +1810,18 @@
                                 >
                                     🌐 Online ({activeOnlineOrders.length})
                                 </button>
+                                <button
+                                    className={`lt-btn cash-tab ${leftSidebarTab === 'drivercash' ? 'active' : ''} ${liveOrders.some(isAwaitingDriverCash) && leftSidebarTab !== 'drivercash' ? 'has-cash' : ''}`}
+                                    onClick={() => { setLeftSidebarTab('drivercash'); setSelectedTable(null); setSelectedTakeawayOrder(null); }}
+                                >
+                                    💵 Driver cash ({liveOrders.filter(isAwaitingDriverCash).length})
+                                </button>
                             </div>
 
                             {/* 2-COLUMN TABLES GRID TILES */}
-                            {leftSidebarTab === 'tables' ? (
+                            {leftSidebarTab === 'drivercash' ? (
+                                <DriverCashModal embedded orders={liveOrders} currency={currency} staffName={currentServer} shopName={(typeof getPosApi === "function" && getPosApi() && getPosApi().getSettings && (getPosApi().getSettings() || {}).restaurant_name) || ""} onClose={() => {}} onDone={() => loadData()} />
+                            ) : leftSidebarTab === 'tables' ? (
                                 tables.length === 0 ? (
                                     <div style={{ textAlign: 'center', padding: '30px 10px', color: '#888' }}>No tables configured</div>
                                 ) : (
@@ -2187,7 +2200,7 @@
                                                                 </div>
                                                                 {activeAppMode === 'till' && (
                                                                     <React.Fragment>
-                                                                        <button className="btn btn-primary" onClick={() => setShowDriverCash(true)}>💵 Open Driver cash</button>
+                                                                        <button className="btn btn-primary" onClick={() => setLeftSidebarTab('drivercash')}>💵 Open Driver cash</button>
                                                                         <button className="btn btn-ghost" onClick={() => setForceSettleId(activeOrderInFocus.OrderID)}>Take payment here instead</button>
                                                                     </React.Fragment>
                                                                 )}
@@ -2496,7 +2509,6 @@
                     )}
 
                     {/* ── SETTLED ORDERS HISTORY MODAL ── */}
-                    {showDriverCash && <DriverCashModal orders={liveOrders} currency={currency} staffName={currentServer} shopName={(typeof getPosApi === "function" && getPosApi() && getPosApi().getSettings && (getPosApi().getSettings() || {}).restaurant_name) || ""} onClose={() => setShowDriverCash(false)} onDone={() => loadData()} />}
                     {showZRead && <ZReadModal orders={liveOrders} currency={currency} staffName={currentServer} shopName={(typeof getPosApi === "function" && getPosApi() && getPosApi().getSettings && (getPosApi().getSettings() || {}).restaurant_name) || ""} onClose={() => setShowZRead(false)} />}
 
                     {showHistoryModal && (
