@@ -170,8 +170,8 @@ body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;
   </div>
 
   <div class="stats-strip">
-    <div class="stat-s"><div class="stat-s-val" id="st-earn" style="color:#27ae60">Rs.0</div><div class="stat-s-lbl">Earnings</div></div>
-    <div class="stat-s"><div class="stat-s-val" id="st-del">0</div><div class="stat-s-lbl">Delivered</div></div>
+    <div class="stat-s"><div class="stat-s-val" id="st-earn" style="color:#27ae60">Rs.0</div><div class="stat-s-lbl">Earned today</div></div>
+    <div class="stat-s"><div class="stat-s-val" id="st-del">0</div><div class="stat-s-lbl">Delivered today</div></div>
     <div class="stat-s"><div class="stat-s-val" id="st-km">—</div><div class="stat-s-lbl">Km today</div></div>
     <div class="stat-s"><div class="stat-s-val" id="st-rate" style="color:#f39c12">⭐ —</div><div class="stat-s-lbl">Rating</div></div>
   </div>
@@ -507,8 +507,9 @@ function drawRoute(order) {
   APP.rest = { lat: order.rest.lat, lng: order.rest.lng, name: order.rest.name }; placeRestMarker();
   var driverPos = APP.gps ? { lat: APP.gps.lat, lng: APP.gps.lng } : { lat: order.rest.lat, lng: order.rest.lng };
   var restPos = { lat: order.rest.lat, lng: order.rest.lng }, custPos = { lat: order.cust.lat, lng: order.cust.lng };
-  var pts = order.status === "pickup" ? [driverPos, restPos, custPos] : [driverPos, custPos];
+  var pts = [restPos, custPos];      // the app shows the paid leg only: restaurant → customer (driver → restaurant is on Google Maps)
   function show(r, note) {
+    if (!r.straight && order.id) APP.km[order.id] = r.km;      // exact road length of the paid leg → used for pay
     APP.routeLayer.clearLayers();
     var line = L.polyline(r.line, { color: "#667eea", weight: 5, opacity: .85, dashArray: r.straight ? "8 8" : null }).addTo(APP.routeLayer);
     L.marker([custPos.lat, custPos.lng], { icon: pinIcon("#27ae60", "C"), title: order.cust.name }).addTo(APP.routeLayer).bindTooltip(order.cust.name || "Customer", { permanent: true, direction: "bottom", offset: [0, 12], className: "mk-lbl" });
@@ -653,19 +654,26 @@ function availCardHtml(o) {
 function esc(t) { return String(t == null ? "" : t).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
 
 function renderEarnings() {
+  var pay = APP.rate > 0 ? 'Pay = Rs. ' + APP.base + ' + Rs. ' + APP.rate + ' per km (restaurant → customer)' : 'Flat pay Rs. ' + APP.fee + ' per delivery';
   return '<div class="orders-wrap">' +
-    '<div class="order-card" style="padding:16px"><div style="font-size:13px;color:#6b7280">Total earned (all delivered)</div>' +
-    '<div style="font-size:30px;font-weight:800;color:#27ae60">Rs. ' + APP.earn.today.toFixed(0) + '</div>' +
-    '<div style="margin-top:10px;font-size:13px;color:#6b7280">' + APP.earn.dels + ' deliveries · Rs. ' + APP.fee + ' per delivery</div></div>' +
-    '<div class="order-card" style="padding:16px;border:2px solid ' + (APP.hold.amt > 0 ? '#f39c12' : '#bbf7d0') + '">' +
-      '<div style="font-size:13px;color:#6b7280">💵 Cash to hand in at the till</div>' +
-      '<div style="font-size:30px;font-weight:800;color:' + (APP.hold.amt > 0 ? '#d97706' : '#15803d') + '">Rs. ' + APP.hold.amt.toFixed(0) + '</div>' +
-      '<div style="margin-top:6px;font-size:13px;color:#6b7280">' + (APP.hold.n ? APP.hold.n + ' delivered order' + (APP.hold.n > 1 ? 's' : '') + ' — give this cash to the cashier when you are back.' : 'Nothing to hand in. 👍') + '</div></div></div>';
+    '<div class="order-card" style="padding:16px"><div style="font-size:13px;color:#6b7280">Your earnings today</div>' +
+    '<div style="font-size:34px;font-weight:800;color:#27ae60">Rs. ' + APP.earn.today.toFixed(0) + '</div>' +
+    '<div style="margin-top:4px;font-size:13px;color:#6b7280">' + APP.earn.dels + ' deliver' + (APP.earn.dels === 1 ? 'y' : 'ies') + ' today</div></div>' +
+    '<div class="order-card" style="padding:16px"><div style="font-size:13px;color:#6b7280">All time</div>' +
+    '<div style="font-size:24px;font-weight:800;color:#27ae60">Rs. ' + (APP.earn.total || 0).toFixed(0) + '</div>' +
+    '<div style="margin-top:4px;font-size:13px;color:#6b7280">' + (APP.earn.totalDels || 0) + ' deliveries</div>' +
+    '<div style="margin-top:10px;font-size:12px;color:#9ca3af">' + pay + '</div></div></div>';
+}
+function cashCardHtml() {
+  return '<div class="order-card" style="padding:16px;border:2px solid ' + (APP.hold.amt > 0 ? '#f39c12' : '#bbf7d0') + '">' +
+    '<div style="font-size:13px;color:#6b7280">💵 Cash to hand in at the till</div>' +
+    '<div style="font-size:28px;font-weight:800;color:' + (APP.hold.amt > 0 ? '#d97706' : '#15803d') + '">Rs. ' + APP.hold.amt.toFixed(0) + '</div>' +
+    '<div style="margin-top:6px;font-size:13px;color:#6b7280">' + (APP.hold.n ? APP.hold.n + ' delivered order' + (APP.hold.n > 1 ? 's' : '') + ' — give this cash to the cashier when you are back.' : 'Nothing to hand in. 👍') + '</div></div>';
 }
 
 function renderHistory() {
   if (!APP.history.length) return '<div class="center-state"><div class="cs-icon">🕐</div><div class="cs-title">No deliveries yet</div></div>';
-  return '<div class="orders-wrap">' + APP.history.slice().reverse().map(function(h){
+  return '<div class="orders-wrap">' + cashCardHtml() + APP.history.slice().reverse().map(function(h){
     return '<div class="order-card" style="padding:12px 14px"><div style="display:flex;justify-content:space-between;font-weight:700"><span>' + esc(h.id) + '</span><span style="color:#27ae60">Rs.' + h.earn.toFixed(0) + '</span></div>' +
       '<div style="font-size:12px;color:#6b7280;margin-top:3px">' + esc(h.addr) + ' · ' + esc(h.time) + '</div>' +
       '<div style="font-size:12px;margin-top:3px;font-weight:700;color:' + (h.settled ? '#15803d' : '#d97706') + '">' + (h.settled ? '✓ Cash handed in (Rs.' + h.amt.toFixed(0) + ')' : '⏳ Hand in Rs.' + h.amt.toFixed(0) + ' at the till') + '</div></div>';
@@ -767,8 +775,11 @@ async function loadLiveDeliveries() {
     const openDels = delRows.filter(function(d) { return !d.DriverEmail && ["delivered","cancelled","pickup","transit"].indexOf(String(d.Status || "").toLowerCase()) < 0; });
 
     // 4. Earnings / history
-    APP.earn.dels = historicalDels.length;
-    APP.earn.today = historicalDels.reduce((sum, d) => sum + (parseFloat(d.Earnings) || 0), 0);
+    var _t0 = new Date(); _t0.setHours(0, 0, 0, 0);
+    var todayDels = historicalDels.filter(function(d) { var t = new Date(d.DeliveredTime); return !isNaN(t) && t >= _t0; });
+    APP.earn.dels = todayDels.length; APP.earn.totalDels = historicalDels.length;
+    APP.earn.today = todayDels.reduce((sum, d) => sum + (parseFloat(d.Earnings) || 0), 0);
+    APP.earn.total = historicalDels.reduce((sum, d) => sum + (parseFloat(d.Earnings) || 0), 0);
     var earnEl = document.getElementById("st-earn");
     var delEl = document.getElementById("st-del");
     if (earnEl) earnEl.textContent = "Rs. " + APP.earn.today.toFixed(0);
