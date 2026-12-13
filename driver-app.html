@@ -370,7 +370,7 @@ function hav(a, b) {
   var x = Math.sin(dl/2)*Math.sin(dl/2) + Math.cos(a.lat*r)*Math.cos(b.lat*r)*Math.sin(dg/2)*Math.sin(dg/2);
   return 2 * R * Math.asin(Math.sqrt(x));
 }
-function showKm() { var el = document.getElementById("st-km"); if (el) el.textContent = (APP.todayKm || 0).toFixed(1) + " km"; }
+function showKm() { var el = document.getElementById("st-km"); if (el) el.textContent = (APP.delKm || 0).toFixed(1) + " km"; }   // sum of today's completed deliveries (restaurant → customer road distance)
 function trackKm(p) {
   if (APP.todayKm == null) { try { APP.todayKm = parseFloat(localStorage.getItem(kmKey())) || 0; } catch (e) { APP.todayKm = 0; } }
   if (APP.lastKmPos && p.acc <= 150) {
@@ -390,7 +390,6 @@ function startGPS() {
     function(pos) {
       APP.gps = { lat: pos.coords.latitude, lng: pos.coords.longitude, acc: pos.coords.accuracy };
       setGPSBar(pos.coords.accuracy);
-      trackKm(APP.gps);
       updateDriverMarker();
       sendLocationToSheet();
     },
@@ -777,6 +776,7 @@ async function loadLiveDeliveries() {
     // 4. Earnings / history
     var _t0 = new Date(); _t0.setHours(0, 0, 0, 0);
     var todayDels = historicalDels.filter(function(d) { var t = new Date(d.DeliveredTime); return !isNaN(t) && t >= _t0; });
+    APP.delKm = todayDels.reduce(function(a, d) { return a + (parseFloat(d.Distance) || 0); }, 0); showKm();
     APP.earn.dels = todayDels.length; APP.earn.totalDels = historicalDels.length;
     APP.earn.today = todayDels.reduce((sum, d) => sum + (parseFloat(d.Earnings) || 0), 0);
     APP.earn.total = historicalDels.reduce((sum, d) => sum + (parseFloat(d.Earnings) || 0), 0);
@@ -875,6 +875,7 @@ async function updateStatus(deliveryId, status) {
          Distance: dk ? dk.km.toFixed(1) : "",
          Earnings: String(payFor(dk ? dk.km : null))
       });
+      if (dk) { APP.delKm = (APP.delKm || 0) + parseFloat(dk.km.toFixed(1)); showKm(); }
 
       // 2. Close the main order row
       if (matchDel && matchDel.id) {
