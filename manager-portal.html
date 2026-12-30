@@ -962,6 +962,7 @@
       const [inv, setInv]             = useState([]);
       const [recFull, setRecFull]     = useState([]);   // [{row, ings}]
       const [targetMargin, setTargetMargin] = useState("");
+      const [ovShare, setOvShare] = useState({});
       const [eqShare, setEqShare] = useState({});        // lower-case dish name → equipment cost added per portion
       const [eqApplied, setEqApplied] = useState({});    // item id → equipment share already added to its price
       const [showMatch, setShowMatch] = useState(false);
@@ -1011,15 +1012,19 @@
         // equipment cost share per dish (from Equipment page) — never blocks the menu if the finance tabs aren't there yet
         try {
           const g = window.POS_GAPI, F = window.POS_FIN, get = t => g.getRows(t).then(r => (r || []).filter(Boolean)).catch(() => []);
-          const [assets, loans, pays, orders, menuRows] = await Promise.all(["Assets", "Loans", "LoanPayments", "Orders", "MenuItems"].map(get));
-          const share = {};
+          const [assets, loans, pays, orders, menuRows, manualRows, pettyRows] = await Promise.all(["Assets", "Loans", "LoanPayments", "Orders", "MenuItems", "Expenses", "PettyCash"].map(get));
+          const share = {}, ovShare = {}, setg = g.getSettings() || {}, basis = setg.eq_basis || "price";
           assets.filter(a => a.Status !== "sold" && a.Status !== "retired" && a.ShareMode !== "none").forEach(a => {
             const loan = loans.find(l => l.LoanID === a.LoanID); if (loan) loan.__interest = F.loanStatus(loan, pays).interestTotal;
-            const names = F.shareSet(a, menuRows), n = F.assetCalc(a, loan, { names, orders, avg: F.avgMonthly(orders, names) });
+            const names = F.shareSet(a, menuRows), factors = F.shareFactors(names, menuRows, orders, basis), n = F.assetCalc(a, loan, { names, orders, avg: F.avgMonthly(orders, names), factors });
             if (n.status === "paidoff" || n.status === "ended") return;
-            names.forEach(nm => { share[nm] = (share[nm] || 0) + n.perUnit; });
+            names.forEach(nm => { share[nm] = (share[nm] || 0) + n.perUnit * (factors[nm] || 1); });
           });
-          setEqShare(share);
+          if (setg.ov_include !== "no") {       // running costs (rent, wages, power…) shared over every dish the same way
+            const allNames = new Set(menuRows.map(m => String(m.Name || "").toLowerCase()).filter(Boolean)), allAvg = F.avgMonthly(orders, allNames), oh = F.overheadMonthly(manualRows, pettyRows);
+            if (allAvg > 0 && oh.total > 0) { const fac = F.shareFactors(allNames, menuRows, orders, basis); allNames.forEach(nm => { ovShare[nm] = oh.total / allAvg * (fac[nm] || 1); }); }
+          }
+          setEqShare(share); setOvShare(ovShare);
           const st = g.getSettings() || {}, ap = {}; Object.keys(st).forEach(k => { if (k.indexOf("eq_applied_") === 0) ap[k.slice(11)] = parseFloat(st[k]) || 0; });
           setEqApplied(ap);
         } catch (e) { /* no finance data yet */ }
@@ -1255,7 +1260,7 @@
             </div>
             <div style={{overflowX:"auto"}}><table className="data-table">
               <thead>
-                <tr><th>Name</th><th>Category</th><th>Price ({currency})</th><th>Cost</th><th>Margin</th><th>Equipment share</th><th>Suggested price</th><th>Status</th><th>Prep Required?</th><th>Recipe</th><th>Actions</th></tr>
+                <tr><th>Name</th><th>Category</th><th>Price ({currency})</th><th>Cost</th><th>Margin</th><th>Other costs share</th><th>Suggested price</th><th>Status</th><th>Prep Required?</th><th>Recipe</th><th>Actions</th></tr>
               </thead>
               <tbody>
                 {filtered.map(item => (
@@ -1268,11 +1273,11 @@
                       return <><td>{currency} {Math.round(c.cost*100)/100}{c.partial && <div style={{fontSize:"10px",color:"#e67e22"}}>⚠ partial</div>}</td>
                         <td style={{fontWeight:700,color:col}}>{currency} {Math.round(m*100)/100}<div style={{fontSize:"11px"}}>{Math.round(pc)}%</div></td></>; })()}
                     {(() => {
-                      const sh = eqShare[(item.name || "").toLowerCase()] || 0, ap = eqApplied[item.id] || 0;
+                      const eqp = eqShare[(item.name || "").toLowerCase()] || 0, ovp = ovShare[(item.name || "").toLowerCase()] || 0, sh = eqp + ovp, ap = eqApplied[item.id] || 0;
                       if (!(sh > 0) && !(ap > 0)) return <><td style={{color:"#bbb"}}>—</td><td style={{color:"#bbb"}}>—</td></>;
                       const base = item.price - ap, sug = window.POS_FIN.roundTo(base + sh, 5), same = Math.abs(sug - item.price) < 0.5;
                       const apply = async () => { try { await window.POS_GAPI.updateRow("MenuItems", 0, item.id, { Price: sug }); await window.POS_GAPI.Settings.update({ ["eq_applied_" + item.id]: String(Math.max(0, sug - base)) }); toast && toast("Price changed to " + currency + " " + sug); await load(); } catch (e) { alert("Could not change the price: " + e.message); } };
-                      return <><td style={{fontWeight:700}}>{sh > 0 ? "+ " + currency + " " + (Math.round(sh*10)/10) : "—"}{ap > 0 && <div style={{fontSize:"10px",color:"#888"}}>{currency} {Math.round(ap)} already in price</div>}</td>
+                      return <><td style={{fontWeight:700}}>{sh > 0 ? "+ " + currency + " " + (Math.round(sh*10)/10) : "—"}{sh > 0 && <div style={{fontSize:"10px",color:"#888",fontWeight:400}}>{eqp > 0 ? "equipment " + (Math.round(eqp*10)/10) : ""}{eqp > 0 && ovp > 0 ? " · " : ""}{ovp > 0 ? "running costs " + (Math.round(ovp*10)/10) : ""}</div>}{ap > 0 && <div style={{fontSize:"10px",color:"#888"}}>{currency} {Math.round(ap)} already in price</div>}</td>
                         <td>{same ? <span style={{color:"#15803d",fontWeight:700,fontSize:"12px"}}>✓ Price up to date</span> : <div><strong>{currency} {sug.toLocaleString()}</strong><div><button className="btn btn-success" style={{padding:"3px 10px",fontSize:"11px",marginTop:"3px"}} onClick={apply}>Apply</button></div></div>}</td></>;
                     })()}
                     <td>
@@ -2949,8 +2954,8 @@
     function assetNumbers(a, d) {
         const F = FIN(), loan = d.loans.find(l => l.LoanID === a.LoanID) || null;
         if (loan) loan.__interest = F.loanStatus(loan, d.pays).interestTotal;
-        const names = F.shareSet(a, d.menu), avg = F.avgMonthly(d.orders, names);
-        return { ...F.assetCalc(a, loan, { names, orders: d.orders, avg }), loan, names, avg };
+        const names = F.shareSet(a, d.menu), avg = F.avgMonthly(d.orders, names), factors = F.shareFactors(names, d.menu, d.orders, (d.set && d.set.eq_basis) || "price");
+        return { ...F.assetCalc(a, loan, { names, orders: d.orders, avg, factors }), loan, names, avg, factors };
     }
     function LoanBadge({ st }) {
         const bad = st.overdue ? ["#fee2e2", "#b91c1c", "Overdue"] : st.dueSoon ? ["#fef3c7", "#92400e", "Due soon"] : st.closed ? ["#dcfce7", "#15803d", "Paid off"] : ["#dbeafe", "#1d4ed8", "Active"];
@@ -3131,6 +3136,14 @@
         return (
             <>
                 <div style={{ fontSize: 13, color: "#666", marginBottom: 10 }}>Add things you buy for the restaurant (machines, furniture, a bike…). Each one loses value a little every month (<b>depreciation</b>) and that is counted as a cost. You choose which dishes share the cost and how fast you want to earn it back — the Menu page then shows a suggested price.</div>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 10, padding: "8px 12px", marginBottom: 10, flexWrap: "wrap" }}>
+                    <b style={{ fontSize: 13 }}>How equipment cost is split between dishes:</b>
+                    <select value={(d.set && d.set.eq_basis) || "price"} onChange={async e => { try { await window.POS_GAPI.Settings.update({ eq_basis: e.target.value }); await reload(); } catch (x) { alert(x.message); } }} style={{ padding: 6, border: "1.5px solid #ddd", borderRadius: 8 }}>
+                        <option value="price">By price — a dish that costs more carries a bigger share (fair)</option>
+                        <option value="equal">Equally — the same amount on every dish</option>
+                    </select>
+                    <label style={{ display: "flex", gap: 6, alignItems: "center", fontSize: 13, marginLeft: "auto" }}><input type="checkbox" checked={!(d.set && d.set.ov_include === "no")} onChange={async e => { try { await window.POS_GAPI.Settings.update({ ov_include: e.target.checked ? "yes" : "no" }); await reload(); } catch (x) { alert(x.message); } }} /> Also share running costs (rent, wages, power…) over the dishes</label>
+                </div>
                 <div className="table-card">
                     <div className="table-card-header"><div className="table-card-title">Equipment & assets</div><button className="btn btn-success" onClick={() => open(null)}>+ Add equipment</button></div>
                     <div style={{ overflowX: "auto" }}><table className="data-table">
@@ -3330,7 +3343,7 @@
                                     <div style={{ fontSize: 13 }}>Earned back <b>{money(n.earned)}</b> of {money(n.totalToRecover)} <span style={{ color: "#888" }}>(should be {money(n.toDate)} by now)</span></div>
                                     <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 12.5, margin: "8px 0" }}>
                                         <span>Needed a month <b>{money(n.needed)}</b></span><span>Earning a month <b style={{ color: n.actualMonthly + 1 < n.needed ? "#b91c1c" : "#15803d" }}>{money(n.actualMonthly)}</b></span>
-                                        <span>Added to each dish <b>{money(n.perUnit)}</b></span><span>Break-even <b>{n.status === "paidoff" ? "done 🎉" : n.breakEvenDate ? fdate(n.breakEvenDate) : "no sales yet"}</b></span></div>
+                                        <span>Added to each dish <b>{money(n.perUnit)}</b>{((d.set && d.set.eq_basis) || "price") === "price" && <small style={{ color: "#888" }}> on average — dearer dishes carry more</small>}</span><span>Break-even <b>{n.status === "paidoff" ? "done 🎉" : n.breakEvenDate ? fdate(n.breakEvenDate) : "no sales yet"}</b></span></div>
                                     {n.status === "behind" && n.fix > 0 && <div style={{ background: "#fff7ed", borderRadius: 8, padding: 8, fontSize: 12.5 }}>💡 To catch up, add about <b>{money(n.fix)}</b> more to each of these dishes — or sell more of them.</div>}</>}
                                 <div style={{ fontSize: 12.5, color: "#555", marginTop: 8, borderTop: "1px solid #f0f0f0", paddingTop: 8 }}>Lost value so far <b>{money(n.depToDate)}</b> · worth now <b>{money(n.bookValue)}</b> · lasts until {fdate(n.endOfLife)}</div>
                                 {loanSt && <div style={{ fontSize: 12.5, marginTop: 6, background: "#f5f7ff", borderRadius: 8, padding: 8 }}>🏦 On credit: repaid <b>{Math.round(loanSt.repaidPct)}%</b> · instalment <b>{money(parseFloat(n.loan.Instalment))}</b> · earning <b style={{ color: n.actualMonthly >= parseFloat(n.loan.Instalment) ? "#15803d" : "#b91c1c" }}>{money(n.actualMonthly)}</b> a month vs the instalment{loanSt.next ? " · next " + fdate(loanSt.next.DueDate) : ""}</div>}
