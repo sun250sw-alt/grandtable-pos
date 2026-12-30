@@ -990,7 +990,7 @@ function buildQueueFromOrders(orders) {
           totalOrdered  : totalQty,
           alreadyServed : preparedQty,
           note          : item.note || item.Notes || orderNotes,
-          extrasList    : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o;})(Array.isArray(item.extras) ? item.extras : []),
+          extrasList    : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1,qty:parseFloat(x.qty)||0,unit:x.unit||""};o.push(m[k]);}});return o;})(Array.isArray(item.extras) ? item.extras : []),
           extras        : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o.map(function(g){return (g.n>1?g.n+"× ":"")+g.name;}).join(", ");})(Array.isArray(item.extras) ? item.extras : []),
           chef          : item.chef || "",
           status        : itemStatus,
@@ -1009,20 +1009,39 @@ function extrasTotals(item) {
   var q = item.qty || 1;
   return (item.extrasList || []).map(function(g, i) { return { i: i, name: g.name, each: g.n, total: g.n * q }; });
 }
+function fmtNum(v) { return String(Math.round(v * 1000) / 1000); }
+// amount of one extra: per portion and for the whole batch, e.g. "0.05 kg" / "0.15 kg"
+function extraAmt(g, portions) {
+  if (g.qty > 0) return fmtNum(g.qty * g.n * portions) + (g.unit ? " " + g.unit : "");
+  return (g.n * portions) + " portion" + (g.n * portions > 1 ? "s" : "");
+}
+function extraAmtEach(g) { return g.qty > 0 ? fmtNum(g.qty * g.n) + (g.unit ? " " + g.unit : "") : g.n + " portion" + (g.n > 1 ? "s" : ""); }
+function extraIngRowsHtml(item, forGate) {
+  var q = item.qty || 1, list = item.extrasList || [];
+  if (!list.length) return "";
+  var head = '<div class="section-lbl" style="color:#c4b5fd;margin-top:14px;">➕ EXTRA INGREDIENTS (for the extras)' + (q > 1 ? ' — ×' + q : '') + '</div>';
+  var rows = list.map(function(g) {
+    var amt = extraAmt(g, q) + (q > 1 ? ' <small style="opacity:.8">(' + extraAmtEach(g) + ' × ' + q + ')</small>' : '');
+    return forGate
+      ? '<div class="ing-check-item" style="border-left:4px solid #a78bfa;"><div style="flex:1;"><strong>➕ ' + g.name + '</strong> <small style="color:#c4b5fd">extra</small></div><div style="color:#c4b5fd;font-weight:800;">' + amt + '</div></div>'
+      : '<div class="ing-row" style="border-left:4px solid #a78bfa;padding-left:8px;"><span class="ing-name" style="color:#ddd6fe;">➕ ' + g.name + '</span><span class="ing-amt" style="color:#c4b5fd;">' + amt + '</span></div>';
+  }).join("");
+  return head + rows;
+}
 function extrasBoxHtml(item) {
   var list = extrasTotals(item);
   if (!list.length) return "";
   var q = item.qty || 1, st = (STATE.extrasDone[item.key] = STATE.extrasDone[item.key] || {});
   var allDone = list.every(function(x) { return st[x.i]; });
-  return '<div style="background:#2e1065;border:3px solid #a78bfa;border-radius:14px;padding:14px 16px;margin:10px 0;">' +
-    '<div style="font-size:18px;font-weight:900;color:#ddd6fe;">➕ EXTRAS TO ADD ' + (allDone ? '<span style="color:#4ade80">— all added ✓</span>' : '<span style="color:#fbbf24">— tick each one when added</span>') + '</div>' +
-    '<div style="font-size:13px;color:#c4b5fd;margin:2px 0 8px;">' + (q > 1 ? 'Making ' + q + ' portions — every portion gets the extras below (totals shown for all ' + q + ').' : 'For this 1 portion.') + '</div>' +
+  return '<div style="background:#2e1065;border:1.5px solid #a78bfa;border-radius:10px;padding:8px 12px;margin:8px 0;">' +
+    '<div style="font-size:13px;font-weight:800;color:#ddd6fe;">➕ EXTRAS TO ADD ' + (allDone ? '<span style="color:#4ade80">— all added ✓</span>' : '<span style="color:#fbbf24">— tick each one when added</span>') + '</div>' +
+    '<div style="font-size:11px;color:#c4b5fd;margin:1px 0 5px;">' + (q > 1 ? 'Making ' + q + ' portions — every portion gets the extras below (totals shown for all ' + q + ').' : 'For this 1 portion.') + '</div>' +
     list.map(function(x) {
       var on = !!st[x.i];
-      return '<div onclick="toggleExtra(\'' + item.key.replace(/'/g, "\\'") + '\',' + x.i + ')" style="display:flex;align-items:center;gap:12px;padding:10px 12px;margin-top:6px;border-radius:10px;cursor:pointer;background:' + (on ? '#14532d' : '#4c1d95') + ';">' +
-        '<span style="font-size:26px;">' + (on ? '✅' : '⬜') + '</span>' +
-        '<span style="font-size:20px;font-weight:900;color:#fff;flex:1;">' + x.name + '</span>' +
-        '<span style="font-size:15px;color:#ddd6fe;text-align:right;">' + x.each + ' per portion' + (q > 1 ? '<br><b style="font-size:20px;color:#fde68a;">TOTAL ' + x.total + '</b>' : '') + '</span>' +
+      return '<div onclick="toggleExtra(\'' + item.key.replace(/'/g, "\\'") + '\',' + x.i + ')" style="display:flex;align-items:center;gap:10px;padding:5px 10px;margin-top:4px;border-radius:8px;cursor:pointer;background:' + (on ? '#14532d' : '#4c1d95') + ';">' +
+        '<span style="font-size:17px;">' + (on ? '✅' : '⬜') + '</span>' +
+        '<span style="font-size:14px;font-weight:800;color:#fff;flex:1;">' + x.name + '</span>' +
+        '<span style="font-size:12px;color:#ddd6fe;text-align:right;">' + extraAmtEach(item.extrasList[x.i]) + ' per portion' + (q > 1 ? '<br><b style="font-size:13px;color:#fde68a;">TOTAL ' + extraAmt(item.extrasList[x.i], q) + '</b>' : '') + '</span>' +
       '</div>';
     }).join("") +
   '</div>';
@@ -1569,7 +1588,7 @@ function renderRecipe() {
           '<div class="gate-title">Mise En Place Check</div>' +
           (qty > 1 ? '<div class="batch-pill">🔥 BATCH SIZE: ' + qty + ' PORTIONS</div>' : '') +
           '<div class="gate-sub">Confirm scaled ingredients for <strong>' + (qty > 1 ? qty + '× ' : '') + item.dish + '</strong>:</div>' +
-          '<div class="ing-check-list">' + ingsHtml + '</div>' +
+          '<div class="ing-check-list">' + ingsHtml + extraIngRowsHtml(item, true) + '</div>' +
           extrasBoxHtml(item) +
           '<button class="gate-btn" onclick="toggleAutoCooking();">✅ Yes, Ready to Cook</button>' +
         '</div>' +
@@ -1698,6 +1717,7 @@ function renderRecipe() {
               return '<div class="ing-row"><span class="ing-name">' + ing.name + '</span><span class="ing-amt">' + scaled + '</span></div>';
             }).join("")
           : '<div style="color:#888;font-size:13px;">No ingredients listed.</div>') +
+        extraIngRowsHtml(item, false) +
       '</div>' +
     '</div>';
 }
