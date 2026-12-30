@@ -8,6 +8,8 @@
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="pos-config.js"></script>
+    <script src="pos-stockflag.js"></script>
+    <script src="pos-finance.js"></script>
     <style>
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif; background: #f0f2f5; color: #1a1a2e; }
@@ -614,6 +616,7 @@
         const [menu, setMenu] = useState([]);
         const [recipes, setRecipes] = useState([]);
         const [expenses, setExpenses] = useState([]);
+        const [refunds, setRefunds] = useState([]);
         const [view, setView] = useState("both");             // chart shows: sales | profit | both
         const [tgtOpen, setTgtOpen] = useState(false);
         const [tgtForm, setTgtForm] = useState({});
@@ -634,7 +637,14 @@
                 g.getRows("Drivers").then(r => r && setDrivers(r.filter(Boolean))).catch(() => {});
                 g.getRows("MenuItems").then(r => r && setMenu(r.filter(Boolean))).catch(() => {});
                 g.getRows("Recipes").then(r => r && setRecipes(r.filter(Boolean))).catch(() => {});
-                g.getRows("Expenses").then(r => r && setExpenses(r.filter(Boolean))).catch(() => {});
+                Promise.all(["Expenses", "PettyCash", "LoanPayments", "Assets", "Refunds", "Wastage", "StockTake"].map(t => g.getRows(t).then(r => (r || []).filter(Boolean)).catch(() => []))).then(([ex, pc, lp, as, rf, ws, st]) => {
+                    setRefunds(rf);
+                    // refunds are money given back: they come off sales and off profit (as a cost on the day they were given)
+                    const rfRows = rf.filter(r => parseFloat(r.Amount) > 0).map(r => ({ ExpenseID: r.RefundID, Name: "Refund " + r.OrderID, Category: "Refunds", Amount: parseFloat(r.Amount), Frequency: "once", StartDate: String(r.Date || r.Time || "").slice(0, 10) }));
+                    const wsRows = ws.filter(w => parseFloat(w.Cost) > 0).map(w => ({ ExpenseID: w.WasteID, Name: "Waste: " + w.ItemName, Category: "Wastage", Amount: parseFloat(w.Cost), Frequency: "once", StartDate: String(w.Date || "").slice(0, 10) }));
+                    const stRows = st.filter(t => parseFloat(t.Cost) < 0).map(t => ({ ExpenseID: t.TakeID, Name: "Missing stock: " + t.ItemName, Category: "Stock loss", Amount: -parseFloat(t.Cost), Frequency: "once", StartDate: String(t.Date || "").slice(0, 10) }));
+                    setExpenses([...ex, ...rfRows, ...wsRows, ...stRows, ...(window.POS_FIN ? window.POS_FIN.asExpenseRows(pc, lp, as) : [])]);
+                }).catch(() => {});
             } catch (e) { console.error("Dashboard stats sync error:", e); }
         };
         useEffect(() => { load(); const iv = setInterval(load, 8000); return () => clearInterval(iv); }, []);
@@ -659,7 +669,8 @@
         const status = (o) => String(o.Status || "").toLowerCase();
 
         const inPeriod = orders.filter(o => { const t = new Date(o.OrderTime).getTime(); return isFinite(t) && t >= startMs && t < endMs && !DEAD_ST.includes(status(o)); });
-        const sales = inPeriod.reduce((a, o) => a + total(o), 0);
+        const refundIn = (a, b) => refunds.reduce((s0, r) => { const t = new Date(r.Time || r.Date).getTime(); return t >= a && t < b ? s0 + (parseFloat(r.Amount) || 0) : s0; }, 0);
+        const sales = inPeriod.reduce((a, o) => a + total(o), 0) - refundIn(startMs, endMs);
         const collected = inPeriod.filter(o => DONE_ST.includes(status(o))).reduce((a, o) => a + total(o), 0);
         const count = inPeriod.length;
         const avg = count ? sales / count : 0;
@@ -670,7 +681,7 @@
         // previous period of the same length, for the ▲▼ comparison
         const prevStart = prevStartD.getTime();
         const prevOrders = orders.filter(o => { const t = new Date(o.OrderTime).getTime(); return isFinite(t) && t >= prevStart && t < startMs && !DEAD_ST.includes(status(o)); });
-        const prevSales = prevOrders.reduce((a, o) => a + total(o), 0);
+        const prevSales = prevOrders.reduce((a, o) => a + total(o), 0) - refundIn(prevStart, startMs);
         const delta = prevSales > 0 ? Math.round(((sales - prevSales) / prevSales) * 100) : null;
 
         // profit = what the dishes sold for − what their ingredients cost (costs as they are now; dishes with no cost set count as unknown)
@@ -951,6 +962,8 @@
       const [inv, setInv]             = useState([]);
       const [recFull, setRecFull]     = useState([]);   // [{row, ings}]
       const [targetMargin, setTargetMargin] = useState("");
+      const [eqShare, setEqShare] = useState({});        // lower-case dish name → equipment cost added per portion
+      const [eqApplied, setEqApplied] = useState({});    // item id → equipment share already added to its price
       const [showMatch, setShowMatch] = useState(false);
       const [autoOff, setAutoOff] = useState(true);
       const [matches, setMatches]     = useState([]);
@@ -995,6 +1008,21 @@
           }
           setInv(await window.POS_GAPI.getRows("Inventory"));
         } catch(e) { console.error("Menu list load error:", e); }
+        // equipment cost share per dish (from Equipment page) — never blocks the menu if the finance tabs aren't there yet
+        try {
+          const g = window.POS_GAPI, F = window.POS_FIN, get = t => g.getRows(t).then(r => (r || []).filter(Boolean)).catch(() => []);
+          const [assets, loans, pays, orders, menuRows] = await Promise.all(["Assets", "Loans", "LoanPayments", "Orders", "MenuItems"].map(get));
+          const share = {};
+          assets.filter(a => a.Status !== "sold" && a.Status !== "retired" && a.ShareMode !== "none").forEach(a => {
+            const loan = loans.find(l => l.LoanID === a.LoanID); if (loan) loan.__interest = F.loanStatus(loan, pays).interestTotal;
+            const names = F.shareSet(a, menuRows), n = F.assetCalc(a, loan, { names, orders, avg: F.avgMonthly(orders, names) });
+            if (n.status === "paidoff" || n.status === "ended") return;
+            names.forEach(nm => { share[nm] = (share[nm] || 0) + n.perUnit; });
+          });
+          setEqShare(share);
+          const st = g.getSettings() || {}, ap = {}; Object.keys(st).forEach(k => { if (k.indexOf("eq_applied_") === 0) ap[k.slice(11)] = parseFloat(st[k]) || 0; });
+          setEqApplied(ap);
+        } catch (e) { /* no finance data yet */ }
       };
 
       useEffect(() => {
@@ -1225,9 +1253,9 @@
                 <button className="btn btn-primary" onClick={handleOpenAddModal}>+ Add Item</button>
               </div>
             </div>
-            <table className="data-table">
+            <div style={{overflowX:"auto"}}><table className="data-table">
               <thead>
-                <tr><th>Name</th><th>Category</th><th>Price ({currency})</th><th>Cost</th><th>Margin</th><th>Status</th><th>Prep Required?</th><th>Recipe</th><th>Actions</th></tr>
+                <tr><th>Name</th><th>Category</th><th>Price ({currency})</th><th>Cost</th><th>Margin</th><th>Equipment share</th><th>Suggested price</th><th>Status</th><th>Prep Required?</th><th>Recipe</th><th>Actions</th></tr>
               </thead>
               <tbody>
                 {filtered.map(item => (
@@ -1239,6 +1267,14 @@
                       const m = item.price - c.cost, pc = item.price>0 ? m/item.price*100 : 0, col = pc>=50?"#27ae60":pc>=25?"#f39c12":"#e74c3c";
                       return <><td>{currency} {Math.round(c.cost*100)/100}{c.partial && <div style={{fontSize:"10px",color:"#e67e22"}}>⚠ partial</div>}</td>
                         <td style={{fontWeight:700,color:col}}>{currency} {Math.round(m*100)/100}<div style={{fontSize:"11px"}}>{Math.round(pc)}%</div></td></>; })()}
+                    {(() => {
+                      const sh = eqShare[(item.name || "").toLowerCase()] || 0, ap = eqApplied[item.id] || 0;
+                      if (!(sh > 0) && !(ap > 0)) return <><td style={{color:"#bbb"}}>—</td><td style={{color:"#bbb"}}>—</td></>;
+                      const base = item.price - ap, sug = window.POS_FIN.roundTo(base + sh, 5), same = Math.abs(sug - item.price) < 0.5;
+                      const apply = async () => { try { await window.POS_GAPI.updateRow("MenuItems", 0, item.id, { Price: sug }); await window.POS_GAPI.Settings.update({ ["eq_applied_" + item.id]: String(Math.max(0, sug - base)) }); toast && toast("Price changed to " + currency + " " + sug); await load(); } catch (e) { alert("Could not change the price: " + e.message); } };
+                      return <><td style={{fontWeight:700}}>{sh > 0 ? "+ " + currency + " " + (Math.round(sh*10)/10) : "—"}{ap > 0 && <div style={{fontSize:"10px",color:"#888"}}>{currency} {Math.round(ap)} already in price</div>}</td>
+                        <td>{same ? <span style={{color:"#15803d",fontWeight:700,fontSize:"12px"}}>✓ Price up to date</span> : <div><strong>{currency} {sug.toLocaleString()}</strong><div><button className="btn btn-success" style={{padding:"3px 10px",fontSize:"11px",marginTop:"3px"}} onClick={apply}>Apply</button></div></div>}</td></>;
+                    })()}
                     <td>
                       <label style={{display:"flex",alignItems:"center",gap:"8px",cursor:"pointer"}} title="Turn off when you run out — hides it from the till and customer app">
                         <span onClick={()=>toggleStatus(item.id)} style={{width:"42px",height:"24px",borderRadius:"12px",background:item.status==="active"?"#27ae60":"#c0c0c0",position:"relative",transition:"all .2s",flexShrink:0}}>
@@ -1285,7 +1321,7 @@
                   </tr>
                 ))}
               </tbody>
-            </table>
+            </table></div>
           </div>
 
           {/* Add / Edit menu item modal */}
@@ -1800,6 +1836,55 @@
         );
     }
 
+    // ── Till access: an individual PIN for a staff member, so the manager PIN never has to be shared ──
+    function TillAccessModal({ who, onClose, onSaved, toast }) {
+      const row = who.row, F = window.POS_FIN, g = window.POS_GAPI;
+      const has = !!(row && row.PinHash && String(row.Active) !== "no");
+      const [pin, setPin] = useState(""), [on, setOn] = useState(has || !row);
+      const [z, setZ] = useState(row ? row.CanZRead === "yes" : false), [pc, setPc] = useState(row ? row.CanPettyCash === "yes" : true), [rf, setRf] = useState(row ? row.CanRefund === "yes" : false);
+      const xp = String((row && row.Notes) || "");
+      const [dc, setDc] = useState(/discount/.test(xp)), [vd, setVd] = useState(/void/.test(xp));
+      const [busy, setBusy] = useState(false), [msg, setMsg] = useState("");
+      const save = async () => {
+        setMsg("");
+        if (on && !has && !/^\d{4,6}$/.test(pin)) return setMsg("Type a PIN of 4 to 6 digits.");
+        if (pin && !/^\d{4,6}$/.test(pin)) return setMsg("The PIN must be 4 to 6 digits.");
+        if (on && !(z || pc || rf || dc || vd)) return setMsg("Tick at least one thing this person may do.");
+        setBusy(true);
+        try {
+          const all = ((await g.getRows("TillAccess")) || []).filter(Boolean);
+          const rec = { StaffName: who.name, CanZRead: z ? "yes" : "", CanPettyCash: pc ? "yes" : "", CanRefund: rf ? "yes" : "", Active: on ? "yes" : "no", Notes: [dc ? "discount" : "", vd ? "void" : ""].filter(Boolean).join(",") };
+          if (pin) {
+            const v = await g.Settings.verifyPin(pin);
+            if (v && v.data && v.data.verified) { setMsg("That is the manager PIN. Choose a different one — the manager PIN should stay private."); setBusy(false); return; }
+            if (all.some(r => r.AccessID !== (row && row.AccessID) && String(r.Active) !== "no" && r.PinHash && F.hashPin(pin, r.Salt) === r.PinHash)) { setMsg("Another person already uses that PIN. Choose a different one."); setBusy(false); return; }
+            rec.Salt = F.newSalt(); rec.PinHash = F.hashPin(pin, rec.Salt); rec.SetAt = new Date().toISOString();
+          }
+          if (!on) { rec.PinHash = ""; }
+          if (row) await g.updateRow("TillAccess", 0, row.AccessID, rec);
+          else await g.appendRow("TillAccess", [g.uid("ACC"), rec.StaffName, rec.PinHash || "", rec.Salt || "", rec.CanZRead, rec.CanPettyCash, rec.CanRefund, rec.Active, rec.SetAt || "", rec.Notes]);
+          toast && toast("✅ Till access saved for " + who.name);
+          onSaved();
+        } catch (e) { setMsg("Could not save: " + e.message); }
+        setBusy(false);
+      };
+      return (
+        <div className="modal-overlay"><div className="modal">
+          <h3>🔑 Till access — {who.name}</h3>
+          <div style={{ fontSize: 13, color: "#666", marginBottom: 10 }}>Give this person their own PIN for manager-level things at the till. Your manager PIN stays private. Every action is recorded with their name.</div>
+          <label style={{ display: "flex", gap: 8, alignItems: "center", fontWeight: 700, marginBottom: 10 }}><input type="checkbox" checked={on} onChange={e => setOn(e.target.checked)} /> Allow till access</label>
+          {on && <>
+            <div className="form-group"><label>{has ? "New PIN (leave empty to keep the current one)" : "PIN (4–6 digits)"}</label><input type="password" inputMode="numeric" maxLength={6} value={pin} onChange={e => setPin(e.target.value.replace(/\D/g, ""))} placeholder={has ? "PIN is set" : "e.g. 4821"} /></div>
+            <div style={{ fontSize: 13, fontWeight: 700, margin: "6px 0 4px" }}>This person may:</div>
+            {[[z, setZ, "Close the day (Z-Read)"], [pc, setPc, "Pay out / add petty cash"], [rf, setRf, "Give refunds"], [dc, setDc, "Give discounts"], [vd, setVd, "Void / cancel orders"]].map(([v, fn, l]) => <label key={l} style={{ display: "flex", gap: 8, alignItems: "center", marginBottom: 6, fontSize: 14 }}><input type="checkbox" checked={v} onChange={e => fn(e.target.checked)} /> {l}</label>)}
+          </>}
+          {!on && has && <div style={{ fontSize: 13, color: "#b45309" }}>Saving will switch off this person's PIN.</div>}
+          {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, margin: "8px 0" }}>{msg}</div>}
+          <div className="modal-actions"><button className="btn btn-ghost" onClick={onClose}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={busy}>{busy ? "Saving..." : "✓ Save"}</button></div>
+        </div></div>
+      );
+    }
+
     function StaffWithDrivers({ toast }) {
       const [subTab, setSubTab] = useState("staff");
       const [drivers, setDrivers] = useState([]);
@@ -1809,6 +1894,8 @@
       const [driverForm, setDriverForm] = useState({ name:"", email:"", phone:"", vehicle:"", plate:"" });
       const [staffForm, setStaffForm]   = useState({ name:"", email:"", role:"Waiter" });
       const [staffList, setStaffList] = useState([]);
+      const [access, setAccess] = useState([]);          // till-access PINs (private Finance sheet)
+      const [accFor, setAccFor] = useState(null);
 
       const load = async () => {
         if (!window.POS_GAPI || !window.POS_GAPI.getSheetId()) return;
@@ -1823,6 +1910,7 @@
           if (stRes && stRes.data) {
               setStaffList(stRes.data.filter(s => s !== null && s !== undefined));
           }
+          window.POS_GAPI.getRows("TillAccess").then(r => setAccess((r || []).filter(Boolean))).catch(() => {});
         } catch(e) { console.error("Staff load error:", e); }
       };
 
@@ -1964,6 +2052,10 @@
                       {s.role==="Manager"&&<span>In charge</span>}
                       {s.role==="Driver"&&<span>🚗 Delivery</span>}
                     </div>
+                    {(() => { const ar = access.find(r => String(r.StaffName).toLowerCase() === String(s.name).toLowerCase() && String(r.Active) !== "no" && r.PinHash);
+                      return <button className="btn btn-ghost" style={{ padding: '6px 14px', fontSize: '11px', width: '100%', marginBottom: '8px', borderColor: '#667eea', color: '#667eea' }} onClick={() => setAccFor({ name: s.name, row: access.find(r => String(r.StaffName).toLowerCase() === String(s.name).toLowerCase()) })}>
+                        🔑 Till access{ar ? " ✓ on" : ""}
+                      </button>; })()}
                     <button className="btn btn-ghost" style={{ padding: '6px 14px', fontSize: '11px', width: '100%', borderColor: '#ef4444', color: '#ef4444' }} onClick={() => handleDeleteStaff(s.id)}>
                         🗑️ Delete Permanent
                     </button>
@@ -1971,6 +2063,7 @@
                 ))}
               </div>
 
+              {accFor && <TillAccessModal who={accFor} onClose={() => setAccFor(null)} onSaved={() => { setAccFor(null); load(); }} toast={toast} />}
               {showAddStaff && (
                  <div className="modal-overlay">
                    <div className="modal">
@@ -2826,25 +2919,68 @@
         );
     }
 
-    // ── Running costs: rent, wages, transport… so profit is real, not just "sales − ingredients" ──
-    function ExpensesPage() {
-        const blank = { Name: "", Category: "Transport / fuel", Amount: "", Frequency: "monthly", StartDate: dkey(new Date()), EndDate: "", Notes: "" };
-        const [rows, setRows] = useState(null);
-        const [currency, setCurrency] = useState("");
-        const [form, setForm] = useState(null);
-        const [saving, setSaving] = useState(false);
+    // ════════════════════════════════════════════════════════════════════════
+    // MONEY: running costs (manual + till petty cash + loan interest + depreciation), equipment, loans, earn-back
+    // ════════════════════════════════════════════════════════════════════════
+    const FIN = () => window.POS_FIN;
+    const PETTY_COLS = ["EntryID","Date","Time","Type","Category","Amount","Reason","TakenBy","RecordedBy","Edited","OriginalAmount","EditedBy","EditedAt","StockFlag","Notes"];
+    const ASSET_COLS = ["AssetID","Name","Category","PurchaseDate","Cost","ResaleValue","LifeMonths","Supplier","ShareMode","ShareItems","ShareCategories","EarnbackMode","EarnbackMonths","OnCredit","LoanID","VolumeMode","MonthlyEstimate","Status","SoldDate","SoldValue","Notes"];
+    const LOAN_COLS = ["LoanID","Lender","Purpose","Amount","Rate","InterestType","Months","StartDate","PayDay","Instalment","AssetID","Status","Notes"];
+    const PAY_COLS = ["PaymentID","LoanID","No","DueDate","Amount","Principal","Interest","Status","PaidDate","Notes"];
+    const ASSET_CATS = ["Kitchen equipment", "Furniture", "Vehicle", "Electronics / POS", "Refurbishment", "Other"];
+    const toRow = (obj, cols) => cols.map(c => obj[c] === undefined || obj[c] === null ? "" : obj[c]);
+    const fdate = (s) => { const d = FIN().parse(s); return d ? d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—"; };
+    const finCard = { background: "#fff", borderRadius: 14, padding: 18, boxShadow: "0 2px 10px rgba(0,0,0,.06)" };
+    const finInp = { padding: 10, borderRadius: 8, border: "2px solid #e8e8e8", width: "100%" };
+
+    // loads everything the money pages need
+    function useFinance() {
+        const [d, setD] = useState(null);
         const load = async () => {
-            try { const s = window.POS_GAPI.getSettings(); if (s && s.currency) setCurrency(s.currency + " "); setRows((await window.POS_GAPI.getRows("Expenses")).filter(Boolean)); }
-            catch (e) { setRows([]); alert("Could not load expenses: " + e.message + "\n(If you use Google Sheets mode, add a tab named Expenses with the columns ExpenseID, Name, Category, Amount, Frequency, StartDate, EndDate, Notes.)"); }
+            const g = window.POS_GAPI, get = (t) => g.getRows(t).then(r => (r || []).filter(Boolean)).catch(() => []);
+            const [manual, petty, assets, loans, pays, orders, menu, recipes, stock, purchases, wastage, stockTake, payRates, clockings, refunds, audit] = await Promise.all(["Expenses", "PettyCash", "Assets", "Loans", "LoanPayments", "Orders", "MenuItems", "Recipes", "Inventory", "Purchases", "Wastage", "StockTake", "PayRates", "Clockings", "Refunds", "AuditLog"].map(get));
+            const set = g.getSettings() || {};
+            setD({ manual, petty, assets, loans, pays, orders, menu, recipes, stock, purchases, wastage, stockTake, payRates, clockings, refunds, audit, set, currency: (set.currency ? set.currency + " " : "") });
         };
-        useEffect(() => { load(); }, []);
-        if (!rows) return <div style={{ padding: 20, textAlign: "center", color: "#888" }}>Loading...</div>;
-        const money = (n) => currency + Math.round(n || 0).toLocaleString();
+        useEffect(() => { load().catch(() => setD({ manual: [], petty: [], assets: [], loans: [], pays: [], orders: [], menu: [], recipes: [], stock: [], purchases: [], wastage: [], stockTake: [], payRates: [], clockings: [], refunds: [], audit: [], set: {}, currency: "" })); }, []);
+        return [d, load];
+    }
+    // asset + its loan + sales numbers → every figure the cards need
+    function assetNumbers(a, d) {
+        const F = FIN(), loan = d.loans.find(l => l.LoanID === a.LoanID) || null;
+        if (loan) loan.__interest = F.loanStatus(loan, d.pays).interestTotal;
+        const names = F.shareSet(a, d.menu), avg = F.avgMonthly(d.orders, names);
+        return { ...F.assetCalc(a, loan, { names, orders: d.orders, avg }), loan, names, avg };
+    }
+    function LoanBadge({ st }) {
+        const bad = st.overdue ? ["#fee2e2", "#b91c1c", "Overdue"] : st.dueSoon ? ["#fef3c7", "#92400e", "Due soon"] : st.closed ? ["#dcfce7", "#15803d", "Paid off"] : ["#dbeafe", "#1d4ed8", "Active"];
+        return <span style={{ background: bad[0], color: bad[1], padding: "3px 9px", borderRadius: 10, fontSize: 11, fontWeight: 800 }}>{bad[2]}</span>;
+    }
+
+    // ── Running costs (one list) ──
+    const EXP_KINDS = [["all", "All"], ["manual", "Manual"], ["till", "From till"], ["loan", "Loans"], ["dep", "Depreciation"], ["in", "Cash in"]];
+    function RunningCostsTab({ d, reload }) {
+        const F = FIN(), money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const blank = { Name: "", Category: "Transport / fuel", Amount: "", Frequency: "monthly", StartDate: dkey(new Date()), EndDate: "", Notes: "" };
+        const [form, setForm] = useState(null), [pf, setPf] = useState(null), [saving, setSaving] = useState(false), [kind, setKind] = useState("all");
+        const synth = F.asExpenseRows(d.petty, d.pays, d.assets);
+        const all = [...d.manual, ...synth];
         const today = new Date(); today.setHours(0, 0, 0, 0);
-        const perDay = expenseOnDay(rows, today);
         const mStart = new Date(today.getFullYear(), today.getMonth(), 1).getTime(), mEnd = new Date(today.getFullYear(), today.getMonth() + 1, 1).getTime();
-        const monthSoFar = expenseBetween(rows, mStart, mEnd);
-        const monthFull = (() => { let t = 0; for (let ms = mStart; ms < mEnd; ms += 86400000) t += expenseOnDay(rows, new Date(ms)); return t; })();
+        const perDay = expenseOnDay(all, today), monthSoFar = expenseBetween(all, mStart, mEnd);
+        const monthFull = (() => { let t = 0; for (let ms = mStart; ms < mEnd; ms += 86400000) t += expenseOnDay(all, new Date(ms)); return t; })();
+        const floatNow = F.floatNow(d.petty, d.set.float_opening);
+        const pending = d.petty.filter(e => e.StockFlag === "pending");
+
+        const rows = [];
+        d.manual.forEach(r => rows.push({ k: "manual", id: r.ExpenseID, date: String(r.StartDate || "").slice(0, 10), name: r.Name, cat: r.Category, amt: parseFloat(r.Amount) || 0, note: (EXP_FREQ[String(r.Frequency).toLowerCase()] || r.Frequency) + (r.Notes ? " · " + r.Notes : ""), raw: r }));
+        d.petty.forEach(e => rows.push({ k: e.Type === "in" ? "in" : "till", id: e.EntryID, date: e.Date, name: e.Type === "in" ? "Float top-up" + (e.Reason ? " — " + e.Reason : "") : (e.Reason || e.Category), cat: e.Type === "in" ? "Cash in" : e.Category,
+            amt: (parseFloat(e.Amount) || 0) * (e.Type === "in" ? 1 : -1) * -1, plus: e.Type === "in", note: (e.TakenBy ? "Taken by " + e.TakenBy : "") + (e.Notes ? " · " + e.Notes : ""), edited: String(e.Edited) === "1", orig: e.OriginalAmount, stock: e.StockFlag, raw: e }));
+        d.pays.filter(p => parseFloat(p.Interest) > 0 && String(p.DueDate) <= F.today()).forEach(p => { const l = d.loans.find(x => x.LoanID === p.LoanID) || {}; rows.push({ k: "loan", id: p.PaymentID, date: p.DueDate, name: "Loan interest — " + (l.Lender || ""), cat: "Loan interest", amt: parseFloat(p.Interest), note: "Instalment " + p.No + " · principal " + money(parseFloat(p.Principal)) + " is not a cost" }); });
+        d.assets.forEach(a => { const dep = (parseFloat(a.Cost) - parseFloat(a.ResaleValue || 0)) / Math.max(1, parseFloat(a.LifeMonths) || 1); if (dep > 0) rows.push({ k: "dep", id: a.AssetID, date: a.PurchaseDate, name: "Depreciation — " + a.Name, cat: "Depreciation", amt: dep, note: "Every month for " + a.LifeMonths + " months" + (a.Status !== "active" ? " (" + a.Status + ")" : "") }); });
+        rows.sort((x, y) => String(y.date).localeCompare(String(x.date)));
+        const shown = rows.filter(r => kind === "all" || r.k === kind);
+
         const save = async () => {
             if (!form.Name.trim()) return alert("Enter a name.");
             if (!(parseFloat(form.Amount) >= 0) || form.Amount === "") return alert("Enter the amount.");
@@ -2853,34 +2989,58 @@
                 const f = { ...form, Name: form.Name.trim(), Amount: parseFloat(form.Amount) };
                 if (form.ExpenseID) await window.POS_GAPI.updateRow("Expenses", 0, form.ExpenseID, f);
                 else await window.POS_GAPI.appendRow("Expenses", [window.POS_GAPI.uid("EXP"), f.Name, f.Category, f.Amount, f.Frequency, f.StartDate, f.EndDate, f.Notes]);
-                await load(); setForm(null);
+                await reload(); setForm(null);
             } catch (e) { alert("Could not save: " + e.message); }
             setSaving(false);
         };
-        const del = async (r) => { if (!confirm("Delete " + r.Name + "? Past profit figures will no longer include it.\n(Tip: set an End date instead to keep history.)")) return; try { await window.POS_GAPI.deleteRow("Expenses", 0, r.ExpenseID); await load(); } catch (e) { alert(e.message); } };
-        const card = { background: "#fff", borderRadius: 14, padding: 18, boxShadow: "0 2px 10px rgba(0,0,0,.06)" };
-        const inp = { padding: 10, borderRadius: 8, border: "2px solid #e8e8e8", width: "100%" };
+        const delManual = async (r) => { if (!confirm("Delete " + r.Name + "? Past profit figures will no longer include it.\n(Tip: set an End date instead to keep history.)")) return; try { await window.POS_GAPI.deleteRow("Expenses", 0, r.ExpenseID); await reload(); } catch (e) { alert(e.message); } };
+        const savePetty = async () => {
+            const n = parseFloat(pf.Amount); if (!(n >= 0)) return alert("Enter the amount.");
+            setSaving(true);
+            try {
+                const e = pf.raw, wasOrig = String(e.Edited) === "1" && e.OriginalAmount !== "" ? e.OriginalAmount : e.Amount;
+                await window.POS_GAPI.updateRow("PettyCash", 0, e.EntryID, { Amount: n, Reason: pf.Reason, Category: pf.Category, TakenBy: pf.TakenBy, Edited: "1", OriginalAmount: wasOrig, EditedBy: "Manager", EditedAt: new Date().toISOString() });
+                await reload(); setPf(null);
+            } catch (er) { alert("Could not save: " + er.message); }
+            setSaving(false);
+        };
+        const delPetty = async (e) => {
+            if (!confirm("Remove this entry? It stays in the history as a deleted line with amount 0.")) return;
+            try { await window.POS_GAPI.updateRow("PettyCash", 0, e.EntryID, { Amount: 0, Edited: "1", OriginalAmount: String(e.Edited) === "1" && e.OriginalAmount !== "" ? e.OriginalAmount : e.Amount, EditedBy: "Manager", EditedAt: new Date().toISOString(), Notes: "Deleted by manager (was " + e.Amount + ")" }); await reload(); } catch (er) { alert(er.message); }
+        };
+        const markAdded = async (e) => { try { await window.POS_GAPI.updateRow("PettyCash", 0, e.EntryID, { StockFlag: "added" }); await reload(); } catch (er) { alert(er.message); } };
+
         return (
             <>
-                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(210px,1fr))", gap: 16, marginBottom: 18 }}>
-                    <div style={card}><div style={{ fontSize: 12, color: "#888" }}>Running cost per day (today)</div><div style={{ fontSize: 30, fontWeight: 800 }}>{money(perDay)}</div></div>
-                    <div style={card}><div style={{ fontSize: 12, color: "#888" }}>This month so far</div><div style={{ fontSize: 30, fontWeight: 800 }}>{money(monthSoFar)}</div></div>
-                    <div style={card}><div style={{ fontSize: 12, color: "#888" }}>Whole month</div><div style={{ fontSize: 30, fontWeight: 800 }}>{money(monthFull)}</div></div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(200px,1fr))", gap: 16, marginBottom: 16 }}>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#888" }}>Running cost per day (today)</div><div style={{ fontSize: 28, fontWeight: 800 }}>{money(perDay)}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#888" }}>This month so far</div><div style={{ fontSize: 28, fontWeight: 800 }}>{money(monthSoFar)}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#888" }}>Whole month</div><div style={{ fontSize: 28, fontWeight: 800 }}>{money(monthFull)}</div></div>
+                    <div style={{ ...finCard, background: floatNow < 0 ? "#fef2f2" : "#fffbeb" }}><div style={{ fontSize: 12, color: "#888" }}>Petty cash float now</div><div style={{ fontSize: 28, fontWeight: 800, color: floatNow < 0 ? "#b91c1c" : "#111" }}>{money(floatNow)}</div></div>
                 </div>
-                <div style={{ fontSize: 13, color: "#666", marginBottom: 12 }}>These are taken off your dish profit on the Dashboard, spread evenly over the days (a monthly cost is split across the days of the month), so you see real profit.</div>
+                {pending.length > 0 && (
+                    <div style={{ background: "#fff7ed", border: "1px solid #fdba74", borderRadius: 12, padding: 12, marginBottom: 14 }}>
+                        <div style={{ fontWeight: 800, marginBottom: 6 }}>🛒 Bought with petty cash — not yet in inventory</div>
+                        {pending.map(e => <div key={e.EntryID} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 13, padding: "3px 0" }}><span>{e.Reason} ({money(parseFloat(e.Amount))}) · {fdate(e.Date)}</span><button className="btn btn-success" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => markAdded(e)}>✓ Added to inventory</button></div>)}
+                    </div>)}
+                <div style={{ fontSize: 13, color: "#666", marginBottom: 10 }}>Everything below is taken off your dish profit on the Dashboard. Monthly costs are spread over the days of the month. Loan <b>principal</b> is not a cost — only the interest is.</div>
                 <div className="table-card">
                     <div className="table-card-header"><div className="table-card-title">Running costs</div><button className="btn btn-success" onClick={() => setForm({ ...blank })}>+ Add cost</button></div>
+                    <div style={{ display: "flex", gap: 6, flexWrap: "wrap", padding: "0 16px 10px" }}>
+                        {EXP_KINDS.map(([k, l]) => <button key={k} onClick={() => setKind(k)} style={{ border: "none", borderRadius: 16, padding: "6px 14px", fontWeight: 700, fontSize: 12, cursor: "pointer", background: kind === k ? "#667eea" : "#eef0f6", color: kind === k ? "#fff" : "#444" }}>{l}</button>)}
+                    </div>
                     <div style={{ overflowX: "auto" }}><table className="data-table">
-                        <thead><tr><th>Name</th><th>Category</th><th>Amount</th><th>How often</th><th>From</th><th>Until</th><th>Actions</th></tr></thead>
+                        <thead><tr><th>Date</th><th>What</th><th>Type</th><th>Amount</th><th>Source</th><th>Actions</th></tr></thead>
                         <tbody>
-                            {rows.length === 0 && <tr><td colSpan="7" style={{ textAlign: "center", color: "#999", padding: 24 }}>No running costs yet — add rent, wages, fuel, electricity…</td></tr>}
-                            {rows.map(r => <tr key={r.ExpenseID}>
-                                <td><strong>{r.Name}</strong>{r.Notes ? <div style={{ fontSize: 11, color: "#999" }}>{r.Notes}</div> : null}</td>
-                                <td><span className="badge badge-blue">{r.Category}</span></td>
-                                <td><strong>{money(parseFloat(r.Amount))}</strong></td>
-                                <td>{EXP_FREQ[String(r.Frequency).toLowerCase()] || r.Frequency}</td>
-                                <td>{String(r.StartDate || "").slice(0, 10)}</td><td>{String(r.EndDate || "").slice(0, 10) || "—"}</td>
-                                <td><div style={{ display: "flex", gap: 6 }}><button className="btn btn-primary" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setForm({ ...blank, ...r, Amount: r.Amount, StartDate: String(r.StartDate || "").slice(0, 10), EndDate: String(r.EndDate || "").slice(0, 10) })}>📝 Edit</button><button className="btn btn-danger" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => del(r)}>🗑️</button></div></td>
+                            {shown.length === 0 && <tr><td colSpan="6" style={{ textAlign: "center", color: "#999", padding: 24 }}>Nothing here yet.</td></tr>}
+                            {shown.map(r => <tr key={r.k + r.id}>
+                                <td>{fdate(r.date)}</td>
+                                <td><strong>{r.name}</strong>{r.note ? <div style={{ fontSize: 11, color: "#999" }}>{r.note}</div> : null}{r.stock === "pending" && <div style={{ fontSize: 11, color: "#c2410c", fontWeight: 700 }}>🛒 not yet in inventory</div>}</td>
+                                <td><span className="badge badge-blue">{r.cat}</span></td>
+                                <td><strong style={{ color: r.plus ? "#15803d" : "#111" }}>{r.plus ? "+" : ""}{money(Math.abs(r.amt))}</strong>{r.edited && <div style={{ fontSize: 11, color: "#b45309" }}>Edited{r.orig !== "" && r.orig !== undefined ? " (was " + money(parseFloat(r.orig)) + ")" : ""}</div>}</td>
+                                <td style={{ fontSize: 12 }}>{{ manual: "Manual", till: "From till", in: "From till", loan: "Loan", dep: "Equipment" }[r.k]}</td>
+                                <td>{r.k === "manual" ? <div style={{ display: "flex", gap: 6 }}><button className="btn btn-primary" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setForm({ ...blank, ...r.raw, StartDate: String(r.raw.StartDate || "").slice(0, 10), EndDate: String(r.raw.EndDate || "").slice(0, 10) })}>📝 Edit</button><button className="btn btn-danger" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => delManual(r.raw)}>🗑️</button></div>
+                                    : (r.k === "till" || r.k === "in") ? <div style={{ display: "flex", gap: 6 }}><button className="btn btn-primary" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setPf({ raw: r.raw, Amount: r.raw.Amount, Reason: r.raw.Reason, Category: r.raw.Category, TakenBy: r.raw.TakenBy })}>📝 Edit</button><button className="btn btn-danger" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => delPetty(r.raw)}>🗑️</button></div> : null}</td>
                             </tr>)}
                         </tbody>
                     </table></div>
@@ -2889,17 +3049,623 @@
                     <div className="modal-overlay"><div className="modal">
                         <h3>{form.ExpenseID ? "Edit" : "Add"} running cost</h3>
                         <div className="form-grid">
-                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Name</label><input style={inp} value={form.Name} onChange={e => setForm({ ...form, Name: e.target.value })} placeholder="e.g. Delivery bike fuel" /></div>
-                            <div className="form-group"><label>Category</label><select style={inp} value={form.Category} onChange={e => setForm({ ...form, Category: e.target.value })}>{EXP_CATS.map(c => <option key={c}>{c}</option>)}</select></div>
-                            <div className="form-group"><label>Amount ({currency.trim()})</label><input style={inp} type="number" value={form.Amount} onChange={e => setForm({ ...form, Amount: e.target.value })} /></div>
-                            <div className="form-group"><label>How often</label><select style={inp} value={form.Frequency} onChange={e => setForm({ ...form, Frequency: e.target.value })}>{Object.entries(EXP_FREQ).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>
-                            <div className="form-group"><label>{form.Frequency === "once" ? "Date" : "Starts"}</label><input style={inp} type="date" value={form.StartDate} onChange={e => setForm({ ...form, StartDate: e.target.value })} /></div>
-                            {form.Frequency !== "once" && <div className="form-group"><label>Ends (optional)</label><input style={inp} type="date" value={form.EndDate} onChange={e => setForm({ ...form, EndDate: e.target.value })} /></div>}
-                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Notes (optional)</label><input style={inp} value={form.Notes} onChange={e => setForm({ ...form, Notes: e.target.value })} /></div>
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Name</label><input style={finInp} value={form.Name} onChange={e => setForm({ ...form, Name: e.target.value })} placeholder="e.g. Delivery bike fuel" /></div>
+                            <div className="form-group"><label>Category</label><select style={finInp} value={form.Category} onChange={e => setForm({ ...form, Category: e.target.value })}>{EXP_CATS.map(c => <option key={c}>{c}</option>)}</select></div>
+                            <div className="form-group"><label>Amount ({d.currency.trim()})</label><input style={finInp} type="number" value={form.Amount} onChange={e => setForm({ ...form, Amount: e.target.value })} /></div>
+                            <div className="form-group"><label>How often</label><select style={finInp} value={form.Frequency} onChange={e => setForm({ ...form, Frequency: e.target.value })}>{Object.entries(EXP_FREQ).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></div>
+                            <div className="form-group"><label>{form.Frequency === "once" ? "Date" : "Starts"}</label><input style={finInp} type="date" value={form.StartDate} onChange={e => setForm({ ...form, StartDate: e.target.value })} /></div>
+                            {form.Frequency !== "once" && <div className="form-group"><label>Ends (optional)</label><input style={finInp} type="date" value={form.EndDate} onChange={e => setForm({ ...form, EndDate: e.target.value })} /></div>}
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Notes (optional)</label><input style={finInp} value={form.Notes} onChange={e => setForm({ ...form, Notes: e.target.value })} /></div>
                         </div>
                         <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setForm(null)}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? "Saving..." : "✓ Save"}</button></div>
-                    </div></div>
-                )}
+                    </div></div>)}
+                {pf && (
+                    <div className="modal-overlay"><div className="modal">
+                        <h3>Edit till entry</h3>
+                        <div style={{ fontSize: 12, color: "#b45309", marginBottom: 8 }}>The original amount is kept in the history and the change shows as a correction on the next Z-Read.</div>
+                        <div className="form-grid">
+                            <div className="form-group"><label>Amount</label><input style={finInp} type="number" value={pf.Amount} onChange={e => setPf({ ...pf, Amount: e.target.value })} /></div>
+                            <div className="form-group"><label>Category</label><input style={finInp} value={pf.Category} onChange={e => setPf({ ...pf, Category: e.target.value })} /></div>
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>What it was for</label><input style={finInp} value={pf.Reason} onChange={e => setPf({ ...pf, Reason: e.target.value })} /></div>
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Taken by</label><input style={finInp} value={pf.TakenBy} onChange={e => setPf({ ...pf, TakenBy: e.target.value })} /></div>
+                        </div>
+                        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setPf(null)}>Cancel</button><button className="btn btn-primary" onClick={savePetty} disabled={saving}>{saving ? "Saving..." : "✓ Save"}</button></div>
+                    </div></div>)}
+            </>
+        );
+    }
+
+    // ── Equipment & assets ──
+    function EquipmentTab({ d, reload }) {
+        const F = FIN(), money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const blankA = { Name: "", Category: ASSET_CATS[0], PurchaseDate: dkey(new Date()), Cost: "", ResaleValue: "0", LifeMonths: "36", Supplier: "", ShareMode: "all", items: [], cats: [], EarnbackMode: "same", EarnbackMonths: "", OnCredit: "no", VolumeMode: "actual", MonthlyEstimate: "", Notes: "",
+            loanMode: "new", loanId: "", Lender: "", Months: "12", Rate: "0", InterestType: "flat", Down: "0", PayDay: "5" };
+        const [form, setForm] = useState(null), [saving, setSaving] = useState(false), [sell, setSell] = useState(null);
+        const menuNames = d.menu.map(m => m.Name).filter(Boolean), menuCats = [...new Set(d.menu.map(m => m.Category).filter(Boolean))];
+        const names = form ? F.shareSet({ ShareMode: form.ShareMode, ShareItems: JSON.stringify(form.items), ShareCategories: JSON.stringify(form.cats) }, d.menu) : new Set();
+        const avg = form ? F.avgMonthly(d.orders, names) : null;
+        const cost = parseFloat(form && form.Cost) || 0, down = parseFloat(form && form.Down) || 0;
+        const loanPreview = form && form.OnCredit === "yes" && form.loanMode === "new" ? F.loanPlan({ Amount: Math.max(0, cost - down), Rate: form.Rate, InterestType: form.InterestType, Months: form.Months }) : null;
+
+        const open = (a) => {
+            if (!a) return setForm({ ...blankA });
+            let items = [], cats = []; try { items = JSON.parse(a.ShareItems || "[]"); } catch (e) {} try { cats = JSON.parse(a.ShareCategories || "[]"); } catch (e) {}
+            setForm({ ...blankA, ...a, PurchaseDate: String(a.PurchaseDate).slice(0, 10), items, cats, loanMode: "link", loanId: a.LoanID || "" });
+        };
+        const save = async () => {
+            if (!form.Name.trim()) return alert("Enter a name.");
+            if (!(cost > 0)) return alert("Enter the cost.");
+            if (!(parseFloat(form.LifeMonths) > 0)) return alert("Enter how many months it will last.");
+            if (form.ShareMode !== "all" && form.ShareMode !== "none" && !names.size) return alert("Pick at least one item or category to share the cost.");
+            const plan = parseFloat(form.MonthlyEstimate) > 0 ? parseFloat(form.MonthlyEstimate) : (form.VolumeMode === "actual" && avg ? Math.round(avg) : 0);
+            if (form.ShareMode !== "none" && !(plan > 0)) return alert("There aren't enough past sales to work out the volume yet — type your own monthly estimate (switch 'Volume' to Manual).");
+            setSaving(true);
+            try {
+                const g = window.POS_GAPI, isNew = !form.AssetID, assetId = form.AssetID || g.uid("AST");
+                let loanId = form.OnCredit === "yes" ? (form.loanMode === "link" ? form.loanId : "") : "";
+                if (isNew && form.OnCredit === "yes" && form.loanMode === "new") {
+                    if (!(parseFloat(form.Months) > 0)) { setSaving(false); return alert("Enter the credit period in months."); }
+                    loanId = g.uid("LN");
+                    const loan = { LoanID: loanId, Lender: form.Lender || form.Supplier || "Supplier credit", Purpose: "Credit for " + form.Name.trim(), Amount: Math.max(0, cost - down), Rate: parseFloat(form.Rate) || 0, InterestType: form.InterestType, Months: parseFloat(form.Months), StartDate: form.PurchaseDate, PayDay: parseFloat(form.PayDay) || 5, Instalment: Math.round(loanPreview.instalment * 100) / 100, AssetID: assetId, Status: "active", Notes: down > 0 ? "Down payment " + down : "" };
+                    await g.appendRow("Loans", toRow(loan, LOAN_COLS));
+                    for (const p of F.loanScheduleRows(loan, g.uid)) await g.appendRow("LoanPayments", toRow(p, PAY_COLS));
+                } else if (form.OnCredit === "yes" && form.loanMode === "link" && loanId) {
+                    await g.updateRow("Loans", 0, loanId, { AssetID: assetId });
+                }
+                const rec = { AssetID: assetId, Name: form.Name.trim(), Category: form.Category, PurchaseDate: form.PurchaseDate, Cost: cost, ResaleValue: parseFloat(form.ResaleValue) || 0, LifeMonths: parseFloat(form.LifeMonths), Supplier: form.Supplier, ShareMode: form.ShareMode,
+                    ShareItems: JSON.stringify(form.items), ShareCategories: JSON.stringify(form.cats), EarnbackMode: form.EarnbackMode, EarnbackMonths: form.EarnbackMode === "manual" ? parseFloat(form.EarnbackMonths) || "" : "", OnCredit: form.OnCredit, LoanID: loanId,
+                    VolumeMode: form.VolumeMode, MonthlyEstimate: plan || "", Status: form.Status || "active", SoldDate: form.SoldDate || "", SoldValue: form.SoldValue || "", Notes: form.Notes };
+                if (isNew) await g.appendRow("Assets", toRow(rec, ASSET_COLS)); else await g.updateRow("Assets", 0, assetId, rec);
+                await reload(); setForm(null);
+            } catch (e) { alert("Could not save: " + e.message); }
+            setSaving(false);
+        };
+        const doSell = async () => {
+            try { await window.POS_GAPI.updateRow("Assets", 0, sell.a.AssetID, { Status: sell.kind, SoldDate: sell.date, SoldValue: parseFloat(sell.value) || 0, Notes: [sell.a.Notes, sell.note].filter(Boolean).join(" · ") }); await reload(); setSell(null); } catch (e) { alert(e.message); }
+        };
+        const del = async (a) => { if (!confirm("Delete " + a.Name + "? Use 'Sold / retired' instead if you just stopped using it — that keeps the history.")) return; try { await window.POS_GAPI.deleteRow("Assets", 0, a.AssetID); await reload(); } catch (e) { alert(e.message); } };
+        const tog = (key, v) => setForm({ ...form, [key]: form[key].includes(v) ? form[key].filter(x => x !== v) : [...form[key], v] });
+        const label = { fontSize: 13, fontWeight: 700, marginBottom: 4, display: "block" };
+        const sec = { gridColumn: "1/-1", fontWeight: 800, fontSize: 12, color: "#667eea", textTransform: "uppercase", marginTop: 6 };
+
+        return (
+            <>
+                <div style={{ fontSize: 13, color: "#666", marginBottom: 10 }}>Add things you buy for the restaurant (machines, furniture, a bike…). Each one loses value a little every month (<b>depreciation</b>) and that is counted as a cost. You choose which dishes share the cost and how fast you want to earn it back — the Menu page then shows a suggested price.</div>
+                <div className="table-card">
+                    <div className="table-card-header"><div className="table-card-title">Equipment & assets</div><button className="btn btn-success" onClick={() => open(null)}>+ Add equipment</button></div>
+                    <div style={{ overflowX: "auto" }}><table className="data-table">
+                        <thead><tr><th>Item</th><th>Bought</th><th>Cost</th><th>Depreciation / month</th><th>Value now</th><th>Cost shared by</th><th>Earn back in</th><th>Status</th><th>Actions</th></tr></thead>
+                        <tbody>
+                            {d.assets.length === 0 && <tr><td colSpan="9" style={{ textAlign: "center", color: "#999", padding: 24 }}>No equipment yet — add your fridge, oven, coffee machine…</td></tr>}
+                            {d.assets.map(a => { const n = assetNumbers(a, d); const share = a.ShareMode === "none" ? "Nothing" : a.ShareMode === "all" ? "All items" : n.names.size + " item" + (n.names.size === 1 ? "" : "s");
+                                return <tr key={a.AssetID}>
+                                    <td><strong>{a.Name}</strong><div style={{ fontSize: 11, color: "#999" }}>{a.Category}{a.Supplier ? " · " + a.Supplier : ""}{a.OnCredit === "yes" ? " · 🏦 credit" : ""}</div></td>
+                                    <td>{fdate(a.PurchaseDate)}</td><td><strong>{money(n.cost)}</strong></td><td>{money(n.depMonthly)}</td>
+                                    <td>{money(n.bookValue)}<div style={{ fontSize: 11, color: "#999" }}>of {money(n.cost)}</div></td>
+                                    <td>{share}</td><td>{Math.round(n.target)} months{a.EarnbackMode === "manual" ? "" : " (= its life)"}</td>
+                                    <td><span className="badge" style={{ background: a.Status === "active" ? "#dcfce7" : "#e5e7eb", color: a.Status === "active" ? "#15803d" : "#555" }}>{a.Status === "active" ? "In use" : a.Status === "sold" ? "Sold" : "Retired"}</span></td>
+                                    <td><div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}><button className="btn btn-primary" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => open(a)}>📝 Edit</button>
+                                        {a.Status === "active" && <button className="btn btn-ghost" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setSell({ a, kind: "sold", date: dkey(new Date()), value: "", note: "" })}>Sold / retired</button>}
+                                        <button className="btn btn-danger" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => del(a)}>🗑️</button></div></td>
+                                </tr>; })}
+                        </tbody>
+                    </table></div>
+                </div>
+                {sell && (
+                    <div className="modal-overlay"><div className="modal">
+                        <h3>{sell.a.Name} — sold or retired</h3>
+                        <div className="form-grid">
+                            <div className="form-group"><label>What happened</label><select style={finInp} value={sell.kind} onChange={e => setSell({ ...sell, kind: e.target.value })}><option value="sold">Sold</option><option value="retired">Retired / thrown away</option></select></div>
+                            <div className="form-group"><label>Date</label><input style={finInp} type="date" value={sell.date} onChange={e => setSell({ ...sell, date: e.target.value })} /></div>
+                            <div className="form-group"><label>Money received ({d.currency.trim()})</label><input style={finInp} type="number" value={sell.value} onChange={e => setSell({ ...sell, value: e.target.value })} placeholder="0" /></div>
+                            <div className="form-group"><label>Note (optional)</label><input style={finInp} value={sell.note} onChange={e => setSell({ ...sell, note: e.target.value })} /></div>
+                        </div>
+                        <div style={{ fontSize: 12, color: "#666", marginBottom: 8 }}>Depreciation stops from this date. Nothing is changed automatically in your running costs — add the sale money there yourself if you want it counted.</div>
+                        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setSell(null)}>Cancel</button><button className="btn btn-primary" onClick={doSell}>✓ Save</button></div>
+                    </div></div>)}
+                {form && (
+                    <div className="modal-overlay"><div className="modal" style={{ maxWidth: 680, maxHeight: "90vh", overflowY: "auto" }}>
+                        <h3>{form.AssetID ? "Edit" : "Add"} equipment</h3>
+                        <div className="form-grid">
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Name</label><input style={finInp} value={form.Name} onChange={e => setForm({ ...form, Name: e.target.value })} placeholder="e.g. Espresso machine" /></div>
+                            <div className="form-group"><label>Category</label><select style={finInp} value={form.Category} onChange={e => setForm({ ...form, Category: e.target.value })}>{ASSET_CATS.map(c => <option key={c}>{c}</option>)}</select></div>
+                            <div className="form-group"><label>Bought on</label><input style={finInp} type="date" value={form.PurchaseDate} onChange={e => setForm({ ...form, PurchaseDate: e.target.value })} /></div>
+                            <div className="form-group"><label>Cost ({d.currency.trim()})</label><input style={finInp} type="number" value={form.Cost} onChange={e => setForm({ ...form, Cost: e.target.value })} /></div>
+                            <div className="form-group"><label>Worth when you're done with it</label><input style={finInp} type="number" value={form.ResaleValue} onChange={e => setForm({ ...form, ResaleValue: e.target.value })} /></div>
+                            <div className="form-group"><label>Will last (months)</label><input style={finInp} type="number" value={form.LifeMonths} onChange={e => setForm({ ...form, LifeMonths: e.target.value })} /></div>
+                            <div className="form-group"><label>Supplier (optional)</label><input style={finInp} value={form.Supplier} onChange={e => setForm({ ...form, Supplier: e.target.value })} /></div>
+                            {cost > 0 && parseFloat(form.LifeMonths) > 0 && <div style={{ gridColumn: "1/-1", background: "#f5f7ff", borderRadius: 10, padding: 10, fontSize: 13 }}>It loses about <b>{money((cost - (parseFloat(form.ResaleValue) || 0)) / parseFloat(form.LifeMonths))}</b> of value every month.</div>}
+
+                            <div style={sec}>Who shares the cost?</div>
+                            <div style={{ gridColumn: "1/-1", display: "flex", gap: 14, flexWrap: "wrap", fontSize: 13 }}>
+                                {[["all", "Apply to all items"], ["categories", "Pick categories"], ["items", "Pick items"], ["none", "Nobody (cost only)"]].map(([v, l]) => <label key={v} style={{ display: "flex", gap: 5, alignItems: "center" }}><input type="radio" checked={form.ShareMode === v} onChange={() => setForm({ ...form, ShareMode: v })} />{l}</label>)}
+                            </div>
+                            {form.ShareMode === "categories" && <div style={{ gridColumn: "1/-1", display: "flex", gap: 8, flexWrap: "wrap" }}>{menuCats.map(c => <label key={c} style={{ background: form.cats.includes(c) ? "#e0e7ff" : "#f3f4f6", padding: "5px 10px", borderRadius: 14, fontSize: 12, cursor: "pointer" }}><input type="checkbox" checked={form.cats.includes(c)} onChange={() => tog("cats", c)} style={{ marginRight: 5 }} />{c}</label>)}</div>}
+                            {form.ShareMode === "items" && <div style={{ gridColumn: "1/-1", display: "flex", gap: 8, flexWrap: "wrap", maxHeight: 140, overflowY: "auto" }}>{menuNames.map(c => <label key={c} style={{ background: form.items.includes(c) ? "#e0e7ff" : "#f3f4f6", padding: "5px 10px", borderRadius: 14, fontSize: 12, cursor: "pointer" }}><input type="checkbox" checked={form.items.includes(c)} onChange={() => tog("items", c)} style={{ marginRight: 5 }} />{c}</label>)}</div>}
+
+                            {form.ShareMode !== "none" && <>
+                                <div style={sec}>Earn it back</div>
+                                <div className="form-group"><label>Earn-back period</label><select style={finInp} value={form.EarnbackMode} onChange={e => setForm({ ...form, EarnbackMode: e.target.value })}><option value="same">Same as its life ({form.LifeMonths || "?"} months)</option><option value="manual">Choose my own</option></select></div>
+                                {form.EarnbackMode === "manual" && <div className="form-group"><label>Earn back in (months)</label><input style={finInp} type="number" value={form.EarnbackMonths} onChange={e => setForm({ ...form, EarnbackMonths: e.target.value })} /></div>}
+                                <div className="form-group" style={{ gridColumn: "1/-1" }}><label>How many of these dishes do you sell in a month?</label>
+                                    <div style={{ display: "flex", gap: 12, fontSize: 13, marginBottom: 6, flexWrap: "wrap" }}>
+                                        <label><input type="radio" checked={form.VolumeMode === "actual"} onChange={() => setForm({ ...form, VolumeMode: "actual" })} /> Use my real sales {avg ? "(about " + Math.round(avg).toLocaleString() + " a month)" : "(not enough history yet)"}</label>
+                                        <label><input type="radio" checked={form.VolumeMode === "manual"} onChange={() => setForm({ ...form, VolumeMode: "manual" })} /> I'll type an estimate</label></div>
+                                    {(form.VolumeMode === "manual" || !avg) && <input style={finInp} type="number" value={form.MonthlyEstimate} onChange={e => setForm({ ...form, MonthlyEstimate: e.target.value })} placeholder="items sold per month" />}
+                                    <div style={{ fontSize: 11.5, color: "#888", marginTop: 4 }}>This is only used to work out how much to add to each dish. Your real sales are checked against it later on the Earn-back page.</div></div>
+                            </>}
+
+                            <div style={sec}>Paid on credit?</div>
+                            <div style={{ gridColumn: "1/-1", display: "flex", gap: 14, fontSize: 13 }}>{[["no", "No — paid in full"], ["yes", "Yes — on credit / instalments"]].map(([v, l]) => <label key={v} style={{ display: "flex", gap: 5, alignItems: "center" }}><input type="radio" checked={form.OnCredit === v} onChange={() => setForm({ ...form, OnCredit: v })} />{l}</label>)}</div>
+                            {form.OnCredit === "yes" && <>
+                                <div style={{ gridColumn: "1/-1", display: "flex", gap: 14, fontSize: 13 }}>
+                                    {!form.AssetID && <label style={{ display: "flex", gap: 5, alignItems: "center" }}><input type="radio" checked={form.loanMode === "new"} onChange={() => setForm({ ...form, loanMode: "new" })} />Set up the credit terms now</label>}
+                                    <label style={{ display: "flex", gap: 5, alignItems: "center" }}><input type="radio" checked={form.loanMode === "link"} onChange={() => setForm({ ...form, loanMode: "link" })} />Link to a loan I already added</label></div>
+                                {form.loanMode === "link" ? <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Loan</label><select style={finInp} value={form.loanId} onChange={e => setForm({ ...form, loanId: e.target.value })}><option value="">— choose —</option>{d.loans.map(l => <option key={l.LoanID} value={l.LoanID}>{l.Lender} — {l.Purpose} ({money(parseFloat(l.Amount))})</option>)}</select></div> : <>
+                                    <div className="form-group"><label>Lender / supplier</label><input style={finInp} value={form.Lender} onChange={e => setForm({ ...form, Lender: e.target.value })} placeholder={form.Supplier || "who you owe"} /></div>
+                                    <div className="form-group"><label>Down payment today</label><input style={finInp} type="number" value={form.Down} onChange={e => setForm({ ...form, Down: e.target.value })} /></div>
+                                    <div className="form-group"><label>Credit period (months)</label><input style={finInp} type="number" value={form.Months} onChange={e => setForm({ ...form, Months: e.target.value })} /></div>
+                                    <div className="form-group"><label>Interest (% a year)</label><input style={finInp} type="number" value={form.Rate} onChange={e => setForm({ ...form, Rate: e.target.value })} /></div>
+                                    <div className="form-group"><label>Interest type</label><select style={finInp} value={form.InterestType} onChange={e => setForm({ ...form, InterestType: e.target.value })}><option value="flat">Flat (on the full amount)</option><option value="reducing">Reducing (on what's left)</option></select></div>
+                                    <div className="form-group"><label>Pay on day of month</label><input style={finInp} type="number" min="1" max="28" value={form.PayDay} onChange={e => setForm({ ...form, PayDay: e.target.value })} /></div>
+                                    {loanPreview && <div style={{ gridColumn: "1/-1", background: "#f5f7ff", borderRadius: 10, padding: 10, fontSize: 13 }}>Instalment about <b>{money(loanPreview.instalment)}</b> a month · total interest <b>{money(loanPreview.totalInterest)}</b>. The earn-back target includes this interest.</div>}</>}
+                            </>}
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Notes (optional)</label><input style={finInp} value={form.Notes} onChange={e => setForm({ ...form, Notes: e.target.value })} /></div>
+                        </div>
+                        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setForm(null)}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? "Saving..." : "✓ Save"}</button></div>
+                    </div></div>)}
+            </>
+        );
+    }
+
+    // ── Loans ──
+    function LoansTab({ d, reload }) {
+        const F = FIN(), money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const blank = { Lender: "", Purpose: "", Amount: "", Rate: "0", InterestType: "flat", Months: "12", StartDate: dkey(new Date()), PayDay: "5", Instalment: "", Notes: "" };
+        const [form, setForm] = useState(null), [saving, setSaving] = useState(false), [openId, setOpenId] = useState("");
+        const plan = form && parseFloat(form.Amount) > 0 && parseFloat(form.Months) > 0 ? F.loanPlan(form) : null;
+        const due = d.loans.map(l => ({ l, st: F.loanStatus(l, d.pays) })).filter(x => x.st.next && (x.st.overdue || x.st.dueSoon));
+        const save = async () => {
+            if (!form.Lender.trim()) return alert("Who is the lender?");
+            if (!plan) return alert("Enter the amount and the number of months.");
+            setSaving(true);
+            try {
+                const g = window.POS_GAPI;
+                if (form.LoanID) { await g.updateRow("Loans", 0, form.LoanID, { Lender: form.Lender, Purpose: form.Purpose, Notes: form.Notes, PayDay: form.PayDay }); }
+                else {
+                    const loan = { ...form, LoanID: g.uid("LN"), Amount: parseFloat(form.Amount), Rate: parseFloat(form.Rate) || 0, Months: parseFloat(form.Months), PayDay: parseFloat(form.PayDay) || 5, Status: "active", AssetID: "" };
+                    const typed = parseFloat(form.Instalment);
+                    loan.Instalment = typed > 0 ? typed : Math.round(plan.instalment * 100) / 100;
+                    const rows = F.loanScheduleRows(loan, g.uid);
+                    if (typed > 0) { let left = loan.Amount; rows.forEach((r, i) => { r.Amount = typed; r.Principal = i === rows.length - 1 ? Math.round(left * 100) / 100 : Math.max(0, Math.round((typed - r.Interest) * 100) / 100); left -= r.Principal; if (i === rows.length - 1) r.Amount = Math.round((r.Principal + r.Interest) * 100) / 100; }); }
+                    await g.appendRow("Loans", toRow(loan, LOAN_COLS));
+                    for (const p of rows) await g.appendRow("LoanPayments", toRow(p, PAY_COLS));
+                }
+                await reload(); setForm(null);
+            } catch (e) { alert("Could not save: " + e.message); }
+            setSaving(false);
+        };
+        const mark = async (p, paid) => { try { await window.POS_GAPI.updateRow("LoanPayments", 0, p.PaymentID, { Status: paid ? "paid" : "due", PaidDate: paid ? F.today() : "" }); await reload(); } catch (e) { alert(e.message); } };
+        const del = async (l) => { if (!confirm("Delete the loan " + l.Lender + " and its whole payment schedule?")) return; try { for (const p of d.pays.filter(x => x.LoanID === l.LoanID)) await window.POS_GAPI.deleteRow("LoanPayments", 0, p.PaymentID); await window.POS_GAPI.deleteRow("Loans", 0, l.LoanID); await reload(); } catch (e) { alert(e.message); } };
+        return (
+            <>
+                {due.length > 0 && <div style={{ background: "#fff7ed", border: "1px solid #fdba74", borderRadius: 12, padding: 12, marginBottom: 14 }}>
+                    <div style={{ fontWeight: 800, marginBottom: 4 }}>⏰ Payments due</div>
+                    {due.map(({ l, st }) => <div key={l.LoanID} style={{ fontSize: 13 }}>{l.Lender} — {money(parseFloat(st.next.Amount))} {st.overdue ? <b style={{ color: "#b91c1c" }}>overdue since {fdate(st.next.DueDate)}</b> : <>due {fdate(st.next.DueDate)} ({st.nextDays === 0 ? "today" : "in " + st.nextDays + " days"})</>}</div>)}
+                </div>}
+                <div style={{ fontSize: 13, color: "#666", marginBottom: 10 }}>Loans and instalments. Only the <b>interest</b> counts as a running cost — the part that pays back the loan itself is money going out, but not a cost.</div>
+                <div className="table-card">
+                    <div className="table-card-header"><div className="table-card-title">Loans & instalments</div><button className="btn btn-success" onClick={() => setForm({ ...blank })}>+ Add loan</button></div>
+                    {d.loans.length === 0 && <div style={{ textAlign: "center", color: "#999", padding: 24 }}>No loans yet. (A loan for equipment you buy on credit is created for you when you add that equipment.)</div>}
+                    {d.loans.map(l => { const st = F.loanStatus(l, d.pays), pays = d.pays.filter(p => p.LoanID === l.LoanID).sort((a, b) => a.No - b.No), asset = d.assets.find(a => a.AssetID === l.AssetID);
+                        return <div key={l.LoanID} style={{ borderTop: "1px solid #f0f0f0", padding: "14px 16px" }}>
+                            <div style={{ display: "flex", justifyContent: "space-between", flexWrap: "wrap", gap: 8 }}>
+                                <div><strong style={{ fontSize: 15 }}>{l.Lender}</strong> <LoanBadge st={st} /><div style={{ fontSize: 12, color: "#888" }}>{l.Purpose}{asset ? " · 🛠️ " + asset.Name : ""}</div></div>
+                                <div style={{ display: "flex", gap: 6 }}><button className="btn btn-ghost" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setOpenId(openId === l.LoanID ? "" : l.LoanID)}>{openId === l.LoanID ? "Hide" : "Schedule"}</button><button className="btn btn-primary" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => setForm({ ...blank, ...l, StartDate: String(l.StartDate).slice(0, 10) })}>📝 Edit</button><button className="btn btn-danger" style={{ padding: "5px 11px", fontSize: 12 }} onClick={() => del(l)}>🗑️</button></div>
+                            </div>
+                            <div style={{ height: 8, background: "#eef0f6", borderRadius: 5, margin: "10px 0 6px", overflow: "hidden" }}><div style={{ width: st.repaidPct + "%", height: 8, background: "#22c55e" }}></div></div>
+                            <div style={{ display: "flex", gap: 18, flexWrap: "wrap", fontSize: 12.5, color: "#444" }}>
+                                <span>Borrowed <b>{money(parseFloat(l.Amount))}</b></span><span>Repaid <b>{Math.round(st.repaidPct)}%</b></span><span>Left to repay <b>{money(st.balance)}</b></span>
+                                <span>Instalment <b>{money(parseFloat(l.Instalment))}</b></span><span>Interest paid <b>{money(st.paidInt)}</b> of {money(st.interestTotal)}</span>
+                                {st.next && <span>Next <b>{fdate(st.next.DueDate)}</b></span>}<span>Ends <b>{fdate(st.endDate)}</b></span>
+                            </div>
+                            {openId === l.LoanID && <div style={{ overflowX: "auto", marginTop: 10 }}><table className="data-table"><thead><tr><th>#</th><th>Due</th><th>Instalment</th><th>Principal</th><th>Interest</th><th>Status</th><th></th></tr></thead><tbody>
+                                {pays.map(p => <tr key={p.PaymentID}><td>{p.No}</td><td>{fdate(p.DueDate)}</td><td>{money(parseFloat(p.Amount))}</td><td>{money(parseFloat(p.Principal))}</td><td>{money(parseFloat(p.Interest))}</td>
+                                    <td>{p.Status === "paid" ? <span style={{ color: "#15803d", fontWeight: 700 }}>✓ Paid {fdate(p.PaidDate)}</span> : String(p.DueDate) < F.today() ? <span style={{ color: "#b91c1c", fontWeight: 700 }}>Overdue</span> : "Due"}</td>
+                                    <td>{p.Status === "paid" ? <button className="btn btn-ghost" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => mark(p, false)}>Undo</button> : <button className="btn btn-success" style={{ padding: "3px 9px", fontSize: 11 }} onClick={() => mark(p, true)}>Mark paid</button>}</td></tr>)}
+                            </tbody></table></div>}
+                        </div>; })}
+                </div>
+                {form && (
+                    <div className="modal-overlay"><div className="modal">
+                        <h3>{form.LoanID ? "Edit" : "Add"} loan</h3>
+                        <div className="form-grid">
+                            <div className="form-group"><label>Lender</label><input style={finInp} value={form.Lender} onChange={e => setForm({ ...form, Lender: e.target.value })} placeholder="Bank / person / supplier" /></div>
+                            <div className="form-group"><label>What it's for</label><input style={finInp} value={form.Purpose} onChange={e => setForm({ ...form, Purpose: e.target.value })} /></div>
+                            {!form.LoanID && <>
+                                <div className="form-group"><label>Amount borrowed ({d.currency.trim()})</label><input style={finInp} type="number" value={form.Amount} onChange={e => setForm({ ...form, Amount: e.target.value })} /></div>
+                                <div className="form-group"><label>Interest (% a year)</label><input style={finInp} type="number" value={form.Rate} onChange={e => setForm({ ...form, Rate: e.target.value })} /></div>
+                                <div className="form-group"><label>Interest type</label><select style={finInp} value={form.InterestType} onChange={e => setForm({ ...form, InterestType: e.target.value })}><option value="flat">Flat (on the full amount)</option><option value="reducing">Reducing (on what's left)</option></select></div>
+                                <div className="form-group"><label>Months to repay</label><input style={finInp} type="number" value={form.Months} onChange={e => setForm({ ...form, Months: e.target.value })} /></div>
+                                <div className="form-group"><label>Start date</label><input style={finInp} type="date" value={form.StartDate} onChange={e => setForm({ ...form, StartDate: e.target.value })} /></div>
+                            </>}
+                            <div className="form-group"><label>Pay on day of month</label><input style={finInp} type="number" min="1" max="28" value={form.PayDay} onChange={e => setForm({ ...form, PayDay: e.target.value })} /></div>
+                            {!form.LoanID && <div className="form-group"><label>Instalment (optional — if the lender's figure is different)</label><input style={finInp} type="number" value={form.Instalment} onChange={e => setForm({ ...form, Instalment: e.target.value })} placeholder={plan ? Math.round(plan.instalment) + " (worked out)" : ""} /></div>}
+                            {plan && !form.LoanID && <div style={{ gridColumn: "1/-1", background: "#f5f7ff", borderRadius: 10, padding: 10, fontSize: 13 }}>Instalment about <b>{money(plan.instalment)}</b> a month · total interest <b>{money(plan.totalInterest)}</b> · you repay <b>{money(parseFloat(form.Amount) + plan.totalInterest)}</b> in all.</div>}
+                            <div className="form-group" style={{ gridColumn: "1/-1" }}><label>Notes (optional)</label><input style={finInp} value={form.Notes} onChange={e => setForm({ ...form, Notes: e.target.value })} /></div>
+                        </div>
+                        <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setForm(null)}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={saving}>{saving ? "Saving..." : "✓ Save"}</button></div>
+                    </div></div>)}
+            </>
+        );
+    }
+
+    // ── Earn-back & payoff (read-only, automatic) ──
+    const ST_LOOK = { ontrack: ["#dcfce7", "#15803d", "On track"], behind: ["#fee2e2", "#b91c1c", "Behind"], paidoff: ["#dbeafe", "#1d4ed8", "Paid off"], ended: ["#e5e7eb", "#555", "Ended"] };
+    function EarnbackTab({ d }) {
+        const F = FIN(), money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const [view, setView] = useState("cards");
+        const calc = d.assets.map(a => ({ a, n: assetNumbers(a, d) }));
+        const loanRows = d.loans.map(l => ({ l, st: F.loanStatus(l, d.pays), asset: d.assets.find(a => a.AssetID === l.AssetID) }));
+        const sumCost = calc.reduce((s, x) => s + x.n.totalToRecover, 0), sumEarn = calc.reduce((s, x) => s + x.n.earned, 0), behind = calc.filter(x => x.n.status === "behind").length;
+        const nextPay = loanRows.filter(x => x.st.next).sort((a, b) => String(a.st.next.DueDate).localeCompare(String(b.st.next.DueDate)))[0];
+        const bar = (pct, mark, col) => <div style={{ position: "relative", height: 12, background: "#eef0f6", borderRadius: 7, overflow: "hidden", margin: "8px 0" }}><div style={{ width: Math.min(100, pct) + "%", height: 12, background: col }}></div>{mark != null && <div style={{ position: "absolute", left: Math.min(100, mark) + "%", top: 0, width: 2, height: 12, background: "#111" }} title="Where you should be by now"></div>}</div>;
+        if (!d.assets.length && !d.loans.length) return <div style={{ ...finCard, textAlign: "center", color: "#888" }}>Add equipment or a loan first — this page then tracks how it is paying itself back, automatically.</div>;
+        return (
+            <>
+                <div style={{ ...finCard, marginBottom: 14, display: "flex", gap: 22, flexWrap: "wrap", alignItems: "center" }}>
+                    <div><div style={{ fontSize: 12, color: "#888" }}>Earned back so far</div><div style={{ fontSize: 24, fontWeight: 800 }}>{money(sumEarn)} <span style={{ fontSize: 13, color: "#888", fontWeight: 600 }}>of {money(sumCost)}</span></div></div>
+                    <div><div style={{ fontSize: 12, color: "#888" }}>Items behind plan</div><div style={{ fontSize: 24, fontWeight: 800, color: behind ? "#b91c1c" : "#15803d" }}>{behind}</div></div>
+                    {nextPay && <div><div style={{ fontSize: 12, color: "#888" }}>Next payment</div><div style={{ fontSize: 16, fontWeight: 800 }}>{money(parseFloat(nextPay.st.next.Amount))} · {nextPay.l.Lender} · {fdate(nextPay.st.next.DueDate)}</div></div>}
+                    <div style={{ marginLeft: "auto", display: "flex", gap: 6 }}>{[["cards", "Cards"], ["timeline", "Timeline"], ["cash", "Cash flow"]].map(([k, l]) => <button key={k} onClick={() => setView(k)} style={{ border: "none", borderRadius: 16, padding: "7px 16px", fontWeight: 700, fontSize: 13, cursor: "pointer", background: view === k ? "#667eea" : "#eef0f6", color: view === k ? "#fff" : "#444" }}>{l}</button>)}</div>
+                </div>
+                {view === "cards" && <>
+                    <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill,minmax(340px,1fr))", gap: 16 }}>
+                        {calc.map(({ a, n }) => { const lk = ST_LOOK[n.status], loanSt = n.loan ? F.loanStatus(n.loan, d.pays) : null;
+                            return <div key={a.AssetID} style={finCard}>
+                                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}><strong style={{ fontSize: 16 }}>{a.Name}</strong><span style={{ background: lk[0], color: lk[1], padding: "3px 10px", borderRadius: 10, fontSize: 11, fontWeight: 800 }}>{lk[2]}</span></div>
+                                <div style={{ fontSize: 12, color: "#888" }}>Bought {fdate(a.PurchaseDate)} · cost {money(n.cost)}{n.interest > 0 ? " + " + money(n.interest) + " interest" : ""}</div>
+                                {a.ShareMode === "none" ? <div style={{ fontSize: 13, color: "#888", margin: "10px 0" }}>No dishes share this cost, so nothing is being earned back from prices.</div> : <>
+                                    {bar(n.progress, n.totalToRecover ? n.toDate / n.totalToRecover * 100 : 0, n.status === "behind" ? "#ef4444" : "#22c55e")}
+                                    <div style={{ fontSize: 13 }}>Earned back <b>{money(n.earned)}</b> of {money(n.totalToRecover)} <span style={{ color: "#888" }}>(should be {money(n.toDate)} by now)</span></div>
+                                    <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 12.5, margin: "8px 0" }}>
+                                        <span>Needed a month <b>{money(n.needed)}</b></span><span>Earning a month <b style={{ color: n.actualMonthly + 1 < n.needed ? "#b91c1c" : "#15803d" }}>{money(n.actualMonthly)}</b></span>
+                                        <span>Added to each dish <b>{money(n.perUnit)}</b></span><span>Break-even <b>{n.status === "paidoff" ? "done 🎉" : n.breakEvenDate ? fdate(n.breakEvenDate) : "no sales yet"}</b></span></div>
+                                    {n.status === "behind" && n.fix > 0 && <div style={{ background: "#fff7ed", borderRadius: 8, padding: 8, fontSize: 12.5 }}>💡 To catch up, add about <b>{money(n.fix)}</b> more to each of these dishes — or sell more of them.</div>}</>}
+                                <div style={{ fontSize: 12.5, color: "#555", marginTop: 8, borderTop: "1px solid #f0f0f0", paddingTop: 8 }}>Lost value so far <b>{money(n.depToDate)}</b> · worth now <b>{money(n.bookValue)}</b> · lasts until {fdate(n.endOfLife)}</div>
+                                {loanSt && <div style={{ fontSize: 12.5, marginTop: 6, background: "#f5f7ff", borderRadius: 8, padding: 8 }}>🏦 On credit: repaid <b>{Math.round(loanSt.repaidPct)}%</b> · instalment <b>{money(parseFloat(n.loan.Instalment))}</b> · earning <b style={{ color: n.actualMonthly >= parseFloat(n.loan.Instalment) ? "#15803d" : "#b91c1c" }}>{money(n.actualMonthly)}</b> a month vs the instalment{loanSt.next ? " · next " + fdate(loanSt.next.DueDate) : ""}</div>}
+                            </div>; })}
+                        {loanRows.filter(x => !x.asset).map(({ l, st }) => <div key={l.LoanID} style={finCard}>
+                            <div style={{ display: "flex", justifyContent: "space-between" }}><strong style={{ fontSize: 16 }}>{l.Lender}</strong><LoanBadge st={st} /></div>
+                            <div style={{ fontSize: 12, color: "#888" }}>{l.Purpose}</div>
+                            {bar(st.repaidPct, null, "#22c55e")}
+                            <div style={{ fontSize: 13 }}>Repaid <b>{Math.round(st.repaidPct)}%</b> · left <b>{money(st.balance)}</b></div>
+                            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 6, fontSize: 12.5, marginTop: 8 }}><span>Instalment <b>{money(parseFloat(l.Instalment))}</b></span><span>Next <b>{st.next ? fdate(st.next.DueDate) : "—"}</b></span><span>Interest paid <b>{money(st.paidInt)}</b></span><span>Ends <b>{fdate(st.endDate)}</b></span></div>
+                        </div>)}
+                    </div>
+                    <div style={{ fontSize: 12, color: "#888", marginTop: 10 }}>"Earned back" assumes the cost share is included in your prices (use the Apply button on the Menu page) and counts the shared dishes actually sold since the purchase date.</div></>}
+                {view === "timeline" && <Timeline d={d} calc={calc} loanRows={loanRows} money={money} />}
+                {view === "cash" && <CashFlow d={d} money={money} />}
+            </>
+        );
+    }
+
+    function Timeline({ d, calc, loanRows, money }) {
+        const F = FIN(), today = F.today();
+        const dates = [F.addMonths(today, -1), F.addMonths(today, 1)];
+        calc.forEach(({ a, n }) => { dates.push(a.PurchaseDate, n.endOfLife); if (n.breakEvenDate) dates.push(n.breakEvenDate); });
+        loanRows.forEach(({ l, st }) => { dates.push(l.StartDate); if (st.endDate) dates.push(st.endDate); });
+        const ds = dates.filter(Boolean).sort(), min = ds[0], max = ds[ds.length - 1], span = Math.max(1, F.parse(max) - F.parse(min));
+        const x = (s) => Math.max(0, Math.min(100, (F.parse(s) - F.parse(min)) / span * 100));
+        const ticks = []; for (let t = F.parse(min.slice(0, 7) + "-01"); t <= F.parse(max); t = new Date(t.getFullYear(), t.getMonth() + (span > 86400000 * 900 ? 12 : span > 86400000 * 400 ? 6 : 3), 1, 12)) ticks.push(F.ymd(t));
+        const rowsL = [];
+        calc.forEach(({ a, n }) => {
+            rowsL.push({ key: a.AssetID, label: a.Name, sub: "equipment", kind: "asset", a, n });
+            const l = loanRows.find(r => r.l.AssetID === a.AssetID); if (l) rowsL.push({ key: l.l.LoanID, label: "🏦 " + l.l.Lender, sub: "credit for " + a.Name, kind: "loan", ...l, indent: true });
+        });
+        loanRows.filter(r => !r.asset).forEach(r => rowsL.push({ key: r.l.LoanID, label: "🏦 " + r.l.Lender, sub: r.l.Purpose, kind: "loan", ...r }));
+        const todayX = x(today);
+        return (
+            <div style={{ ...finCard, overflowX: "auto" }}>
+                <div style={{ minWidth: 760 }}>
+                    <div style={{ display: "flex" }}><div style={{ width: 170 }}></div><div style={{ flex: 1, position: "relative", height: 22, borderBottom: "1px solid #ddd" }}>{ticks.map(t => <div key={t} style={{ position: "absolute", left: x(t) + "%", fontSize: 11, color: "#888", borderLeft: "1px solid #eee", paddingLeft: 3, height: 22 }}>{F.parse(t).toLocaleDateString("en-GB", { month: "short", year: "2-digit" })}</div>)}</div></div>
+                    {rowsL.map(r => <div key={r.key} style={{ display: "flex", alignItems: "center", borderBottom: "1px solid #f3f4f6", minHeight: 54 }}>
+                        <div style={{ width: 170, paddingLeft: r.indent ? 16 : 0, fontSize: 12.5 }}><b>{r.label}</b><div style={{ fontSize: 10.5, color: "#999" }}>{r.sub}</div></div>
+                        <div style={{ flex: 1, position: "relative", height: 54 }}>
+                            <div style={{ position: "absolute", left: todayX + "%", top: 0, bottom: 0, width: 0, borderLeft: "2px dashed #ef4444", zIndex: 3 }}></div>
+                            {r.kind === "asset" && (() => { const { a, n } = r, s = x(a.PurchaseDate), eEnd = x(n.breakEvenDate && n.status !== "paidoff" ? (n.breakEvenDate < F.addMonths(a.PurchaseDate, Math.round(n.target)) ? F.addMonths(a.PurchaseDate, Math.round(n.target)) : n.breakEvenDate) : F.addMonths(a.PurchaseDate, Math.round(n.target))), lifeEnd = x(n.endOfLife);
+                                return <>
+                                    <div title="Earn-back" style={{ position: "absolute", left: s + "%", width: Math.max(0.5, eEnd - s) + "%", top: 10, height: 16, background: "#c7d2fe", borderRadius: 8, overflow: "hidden" }}><div style={{ width: Math.min(100, n.progress) + "%", height: 16, background: n.status === "behind" ? "#ef4444" : "#22c55e" }}></div></div>
+                                    <div title="Life / depreciation" style={{ position: "absolute", left: s + "%", width: Math.max(0.5, lifeEnd - s) + "%", top: 34, height: 6, background: "#e5e7eb", borderRadius: 3, overflow: "hidden" }}><div style={{ width: (n.life ? Math.min(100, n.elapsed / n.life * 100) : 0) + "%", height: 6, background: "#9ca3af" }}></div></div>
+                                    {n.breakEvenDate && n.status !== "paidoff" && <div title={"Break-even " + fdate(n.breakEvenDate)} style={{ position: "absolute", left: x(n.breakEvenDate) + "%", top: 6, fontSize: 13, transform: "translateX(-50%)", color: "#4f46e5" }}>◆</div>}
+                                    {n.status === "paidoff" && <div style={{ position: "absolute", left: eEnd + "%", top: 8, fontSize: 14 }}>✔</div>}
+                                    <div title={"End of life " + fdate(n.endOfLife)} style={{ position: "absolute", left: lifeEnd + "%", top: 30, fontSize: 13, color: "#6b7280", transform: "translateX(-50%)" }}>⚑</div>
+                                </>; })()}
+                            {r.kind === "loan" && (() => { const { l, st } = r, s = x(l.StartDate), e = x(st.endDate), pays = d.pays.filter(p => p.LoanID === l.LoanID), lastPaid = pays.filter(p => p.Status === "paid").map(p => p.DueDate).sort().pop();
+                                return <>
+                                    <div title="Loan period" style={{ position: "absolute", left: s + "%", width: Math.max(0.5, e - s) + "%", top: 14, height: 12, background: "#fde68a", borderRadius: 6, overflow: "hidden" }}>{lastPaid && <div style={{ width: ((x(lastPaid) - s) / Math.max(0.5, e - s) * 100) + "%", height: 12, background: "#f59e0b" }}></div>}</div>
+                                    {pays.map(p => <div key={p.PaymentID} title={fdate(p.DueDate) + " · " + money(parseFloat(p.Amount)) + (p.Status === "paid" ? " paid" : "")} style={{ position: "absolute", left: x(p.DueDate) + "%", top: 30, width: 7, height: 7, borderRadius: 4, transform: "translateX(-50%)", background: p.Status === "paid" ? "#16a34a" : String(p.DueDate) < today ? "#dc2626" : "#9ca3af" }}></div>)}
+                                    {st.closed && <div style={{ position: "absolute", left: e + "%", top: 10, fontSize: 14 }}>✔</div>}
+                                </>; })()}
+                        </div>
+                    </div>)}
+                    <div style={{ fontSize: 11.5, color: "#666", marginTop: 10, display: "flex", gap: 16, flexWrap: "wrap" }}>
+                        <span><span style={{ display: "inline-block", width: 14, height: 8, background: "#22c55e", borderRadius: 4 }}></span> earned back so far (red = behind)</span><span><span style={{ display: "inline-block", width: 14, height: 8, background: "#c7d2fe", borderRadius: 4 }}></span> earn-back period</span>
+                        <span><span style={{ display: "inline-block", width: 14, height: 5, background: "#9ca3af", borderRadius: 3 }}></span> equipment life used</span><span><span style={{ display: "inline-block", width: 14, height: 8, background: "#f59e0b", borderRadius: 4 }}></span> loan repaid · dots = instalments (green paid, red late)</span>
+                        <span>◆ break-even forecast · ✔ paid off · ⚑ end of life · <span style={{ color: "#ef4444" }}>┆</span> today</span></div>
+                </div>
+            </div>
+        );
+    }
+
+    function CashFlow({ d, money }) {
+        const F = FIN(), [mode, setMode] = useState("cash"), [open, setOpen] = useState(d.set.cash_opening_balance || ""), [saved, setSaved] = useState(false);
+        const costMap = dishCostMap(d.menu, d.recipes, d.stock);
+        const now = new Date(), curKey = F.monthKey(now), keys = [];
+        for (let i = -5; i <= 6; i++) { const t = new Date(now.getFullYear(), now.getMonth() + i, 1); keys.push(F.monthKey(t)); }
+        const synth = F.asExpenseRows([], [], d.assets);                  // depreciation only (interest + petty handled separately)
+        const mOf = (s) => String(s || "").slice(0, 7);
+        const monthExp = (list, key) => { const [y, m] = key.split("-").map(Number); let t = 0; for (let day = 1, dim = new Date(y, m, 0).getDate(); day <= dim; day++) t += expenseOnDay(list, new Date(y, m - 1, day)); return t; };
+        const data = keys.map(k => {
+            const os = d.orders.filter(o => F.live(o) && F.monthKey(new Date(o.OrderTime)) === k);
+            const sales = os.reduce((a, o) => a + (parseFloat(o.Total) || 0), 0);
+            let ingr = 0; os.forEach(o => F.itemsOf(o).forEach(it => { const c = costMap[String(it.name || it.Name || "").toLowerCase()]; if (c != null && !it.isDeal) ingr += c * (parseInt(it.qty || it.quantity, 10) || 1); }));
+            const manual = monthExp(d.manual, k), dep = monthExp(synth, k);
+            const petty = d.petty.filter(e => e.Type !== "in" && mOf(e.Date) === k).reduce((a, e) => a + (parseFloat(e.Amount) || 0), 0);
+            const pays = d.pays.filter(p => mOf(p.Status === "paid" ? p.PaidDate || p.DueDate : p.DueDate) === k);
+            const loanPay = pays.reduce((a, p) => a + (parseFloat(p.Amount) || 0), 0), interest = d.pays.filter(p => mOf(p.DueDate) === k).reduce((a, p) => a + (parseFloat(p.Interest) || 0), 0);
+            const buy = d.assets.filter(a => mOf(a.PurchaseDate) === k).reduce((s, a) => { const l = d.loans.find(x => x.LoanID === a.LoanID); return s + (parseFloat(a.Cost) || 0) - (l ? parseFloat(l.Amount) || 0 : 0); }, 0);
+            const bill = (d.purchases || []).filter(p => mOf(p.PaidDate) === k).reduce((a, p) => a + (parseFloat(p.PaidAmount) || 0), 0) + (k >= curKey ? (d.purchases || []).filter(p => !p.PaidDate || p.Status !== "paid").reduce((a, p) => a + (mOf(p.DueDate || p.Date) === k ? Math.max(0, (parseFloat(p.Amount) || 0) - (parseFloat(p.PaidAmount) || 0)) : 0), 0) : 0);
+            return { k, sales, ingr, manual, dep, petty, loanPay, interest, buy, bill, future: k > curKey, now: k === curKey };
+        });
+        // forecast: typical sales / ingredient / petty cash from the last three months that had sales
+        const past = data.filter(x => !x.future && !x.now && x.sales > 0).slice(-3), avg = (f) => past.length ? past.reduce((a, x) => a + x[f], 0) / past.length : 0;
+        const hasBills = (d.purchases || []).length > 0, pastB = data.filter(x => !x.future && !x.now && x.bill > 0).slice(-3);
+        const avgBill = pastB.length ? pastB.reduce((a, x) => a + x.bill, 0) / pastB.length : 0;
+        data.forEach(x => { if (x.future) { x.sales = avg("sales"); x.ingr = avg("ingr"); x.petty = avg("petty"); x.bill = Math.max(x.bill, avgBill); } });
+        const inC = (x) => x.sales, outC = (x) => mode === "cash" ? (hasBills ? x.bill : x.ingr) + x.manual + x.petty + x.loanPay + x.buy : x.ingr + x.manual + x.petty + x.interest + x.dep;
+        let bal = parseFloat(open) || 0; data.forEach(x => { x.net = inC(x) - outC(x); bal += x.net; x.bal = bal; });
+        const mx = Math.max(1, ...data.map(x => Math.max(inC(x), outC(x))));
+        const saveOpen = async () => { try { await window.POS_GAPI.Settings.update({ cash_opening_balance: String(open || 0) }); setSaved(true); setTimeout(() => setSaved(false), 1500); } catch (e) { alert(e.message); } };
+        const lbl = (k) => F.parse(k + "-01").toLocaleDateString("en-GB", { month: "short" });
+        return (
+            <div style={finCard}>
+                <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center", marginBottom: 12 }}>
+                    {[["cash", "Cash (money in & out)"], ["profit", "Profit"]].map(([k, l]) => <button key={k} onClick={() => setMode(k)} style={{ border: "none", borderRadius: 16, padding: "6px 14px", fontWeight: 700, fontSize: 12, cursor: "pointer", background: mode === k ? "#667eea" : "#eef0f6", color: mode === k ? "#fff" : "#444" }}>{l}</button>)}
+                    {mode === "cash" && <span style={{ marginLeft: "auto", fontSize: 12 }}>Cash at the start of {lbl(keys[0])}: <input type="number" value={open} onChange={e => setOpen(e.target.value)} style={{ width: 110, padding: 5, border: "1.5px solid #ddd", borderRadius: 6 }} /> <button className="btn btn-ghost" style={{ padding: "3px 10px", fontSize: 12 }} onClick={saveOpen}>{saved ? "✓ saved" : "Save"}</button></span>}
+                </div>
+                <div style={{ display: "flex", gap: 6, alignItems: "flex-end", height: 170, borderBottom: "1px solid #ddd", marginBottom: 6 }}>
+                    {data.map(x => <div key={x.k} style={{ flex: 1, display: "flex", gap: 3, alignItems: "flex-end", height: "100%", justifyContent: "center", opacity: x.future ? 0.5 : 1 }} title={lbl(x.k) + ": in " + money(inC(x)) + " · out " + money(outC(x))}>
+                        <div style={{ width: "36%", height: (inC(x) / mx * 100) + "%", background: "#22c55e", borderRadius: "4px 4px 0 0" }}></div>
+                        <div style={{ width: "36%", height: (outC(x) / mx * 100) + "%", background: "#ef4444", borderRadius: "4px 4px 0 0" }}></div></div>)}
+                </div>
+                <div style={{ display: "flex", gap: 6, fontSize: 11, color: "#666", textAlign: "center" }}>{data.map(x => <div key={x.k} style={{ flex: 1, fontWeight: x.now ? 800 : 500 }}>{lbl(x.k)}{x.future ? " ▸" : ""}</div>)}</div>
+                <div style={{ overflowX: "auto", marginTop: 14 }}><table className="data-table" style={{ fontSize: 12 }}>
+                    <thead><tr><th>Month</th><th>Sales in</th><th>{mode === "cash" && hasBills ? "Supplier bills" : "Ingredients*"}</th><th>Running costs</th><th>Petty cash</th>{mode === "cash" ? <><th>Loan payments</th><th>Equipment bought</th></> : <><th>Loan interest</th><th>Depreciation</th></>}<th>Net</th>{mode === "cash" && <th>Cash left</th>}</tr></thead>
+                    <tbody>{data.map(x => <tr key={x.k} style={{ opacity: x.future ? 0.6 : 1, background: x.now ? "#f5f7ff" : undefined }}>
+                        <td><b>{F.parse(x.k + "-01").toLocaleDateString("en-GB", { month: "short", year: "2-digit" })}</b>{x.future ? " (forecast)" : x.now ? " (so far)" : ""}</td>
+                        <td style={{ color: "#15803d" }}>{money(x.sales)}</td><td>{money(mode === "cash" && hasBills ? x.bill : x.ingr)}</td><td>{money(x.manual)}</td><td>{money(x.petty)}</td>
+                        {mode === "cash" ? <><td>{money(x.loanPay)}</td><td>{money(x.buy)}</td></> : <><td>{money(x.interest)}</td><td>{money(x.dep)}</td></>}
+                        <td style={{ fontWeight: 800, color: x.net >= 0 ? "#15803d" : "#b91c1c" }}>{money(x.net)}</td>{mode === "cash" && <td style={{ fontWeight: 700, color: x.bal >= 0 ? "#111" : "#b91c1c" }}>{money(x.bal)}</td>}
+                    </tr>)}</tbody></table></div>
+                <div style={{ fontSize: 11.5, color: "#888", marginTop: 8 }}>* Ingredient cost is an estimate from your recipe costs for the dishes sold (supplier bills aren't entered). Forecast months use your average sales of the last three months plus the loan payments and costs already planned. In <b>Cash</b> view loan <i>principal</i> and equipment purchases count as money out; in <b>Profit</b> view only interest and depreciation count.</div>
+            </div>
+        );
+    }
+
+    // ── Supplier bills ──
+    const parseItems = (s) => { try { const a = JSON.parse(s || "[]"); return Array.isArray(a) ? a : []; } catch (e) { return []; } };
+    function BillsTab({ d, reload }) {
+        const F = FIN(), g = window.POS_GAPI, money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const today = dkey(new Date());
+        const blank = { Date: today, Supplier: "", Description: "", Amount: "", Paid: "full", PaidAmount: "", Method: "Cash", DueDate: "", Notes: "", lines: [], upCost: true };
+        const [f, setF] = useState(null), [busy, setBusy] = useState(false), [msg, setMsg] = useState("");
+        const owed = (p) => Math.max(0, (parseFloat(p.Amount) || 0) - (parseFloat(p.PaidAmount) || 0));
+        const list = [...d.purchases].sort((a, b) => String(b.Date).localeCompare(String(a.Date)));
+        const unpaid = list.filter(p => owed(p) > 0.005), overdue = unpaid.filter(p => p.DueDate && p.DueDate < today);
+        const mKey = today.slice(0, 7), thisMonth = list.filter(p => String(p.Date).slice(0, 7) === mKey).reduce((a, p) => a + (parseFloat(p.Amount) || 0), 0);
+        const suppliers = [...new Set(list.map(p => p.Supplier).filter(Boolean))];
+        const save = async () => {
+            setMsg(""); const amt = parseFloat(f.Amount);
+            if (!f.Supplier.trim()) return setMsg("Type the supplier's name.");
+            if (!(amt > 0)) return setMsg("Type the bill total.");
+            const paid = f.Paid === "full" ? amt : f.Paid === "none" ? 0 : Math.min(amt, parseFloat(f.PaidAmount) || 0);
+            const lines = f.lines.filter(l => l.id && parseFloat(l.qty) > 0);
+            setBusy(true);
+            try {
+                const status = paid >= amt - 0.005 ? "paid" : paid > 0 ? "part" : "unpaid";
+                await g.appendRow("Purchases", [g.uid("PUR"), f.Date, f.Supplier.trim(), f.Description.trim(), amt, paid, paid > 0 ? f.Date : "", f.Method, f.DueDate, status, JSON.stringify(lines.map(l => ({ id: l.id, name: l.name, qty: parseFloat(l.qty), price: parseFloat(l.price) || 0 }))), f.Notes.trim()]);
+                if (lines.length) {
+                    const fresh = ((await g.getRows("Inventory")) || []).filter(Boolean);
+                    for (const l of lines) {
+                        const it = fresh.find(x => x.ItemID === l.id); if (!it) continue;
+                        const up = { Quantity: String(Math.round(((parseFloat(it.Quantity) || 0) + parseFloat(l.qty)) * 1000) / 1000), LastUpdated: new Date().toISOString() };
+                        if (f.upCost && parseFloat(l.price) > 0) up.Cost = String(l.price);
+                        await g.updateRow("Inventory", 0, it.ItemID, up);
+                    }
+                    g.syncAvailability && g.syncAvailability();
+                }
+                F.audit("Manager", "Supplier bill", f.Supplier + " " + money(amt) + (paid < amt ? " (owing " + money(amt - paid) + ")" : " paid"));
+                setF(null); await reload();
+            } catch (e) { setMsg("Could not save: " + e.message); }
+            setBusy(false);
+        };
+        const markPaid = async (p) => {
+            const m = window.prompt("Pay " + money(owed(p)) + " to " + p.Supplier + ". How was it paid? (Cash / Bank / Card)", p.Method || "Cash"); if (m === null) return;
+            try { await g.updateRow("Purchases", 0, p.PurchaseID, { PaidAmount: String(parseFloat(p.Amount) || 0), PaidDate: today, Method: m || "Cash", Status: "paid" }); F.audit("Manager", "Bill paid", p.Supplier + " " + money(owed(p))); await reload(); } catch (e) { alert(e.message); }
+        };
+        const del = async (p) => { if (!window.confirm("Delete this bill? (Stock already received is not removed.)")) return; try { await g.deleteRow("Purchases", 0, p.PurchaseID); F.audit("Manager", "Bill deleted", p.Supplier + " " + money(parseFloat(p.Amount))); await reload(); } catch (e) { alert(e.message); } };
+        const setLine = (i, k, v) => setF({ ...f, lines: f.lines.map((l, j) => j === i ? { ...l, [k]: v } : l) });
+        return (
+            <div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))", gap: 12, marginBottom: 14 }}>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>Bought this month</div><div style={{ fontSize: 22, fontWeight: 800 }}>{money(thisMonth)}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>We owe suppliers</div><div style={{ fontSize: 22, fontWeight: 800, color: unpaid.length ? "#b45309" : "#15803d" }}>{money(unpaid.reduce((a, p) => a + owed(p), 0))}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>Overdue bills</div><div style={{ fontSize: 22, fontWeight: 800, color: overdue.length ? "#b91c1c" : "#15803d" }}>{overdue.length}</div></div>
+                </div>
+                <div style={finCard}>
+                    <div style={{ display: "flex", alignItems: "center", marginBottom: 10 }}><b style={{ fontSize: 16 }}>🧾 Supplier bills</b><button className="btn btn-primary" style={{ marginLeft: "auto" }} onClick={() => setF({ ...blank })}>+ Add a bill</button></div>
+                    {list.length === 0 ? <div style={{ color: "#888", padding: 16, textAlign: "center" }}>No bills yet. Add what you buy from suppliers — paid now or on credit — and the money page tracks what you still owe.</div> :
+                        <div style={{ overflowX: "auto" }}><table className="data-table" style={{ fontSize: 13 }}><thead><tr><th>Date</th><th>Supplier</th><th>What</th><th>Total</th><th>Owing</th><th>Due</th><th></th></tr></thead><tbody>{list.map(p => {
+                            const o = owed(p), late = o > 0 && p.DueDate && p.DueDate < today;
+                            return <tr key={p.PurchaseID}><td>{String(p.Date).slice(0, 10)}</td><td><b>{p.Supplier}</b></td><td>{p.Description}{parseItems(p.Items).length ? <span style={{ color: "#888" }}> · {parseItems(p.Items).length} stock line(s)</span> : null}</td><td>{money(parseFloat(p.Amount))}</td>
+                                <td style={{ fontWeight: 800, color: o ? (late ? "#b91c1c" : "#b45309") : "#15803d" }}>{o ? money(o) : "Paid"}</td><td>{o ? (p.DueDate || "—") + (late ? " ⚠️" : "") : ""}</td>
+                                <td style={{ whiteSpace: "nowrap" }}>{o > 0 && <button className="btn btn-primary" style={{ padding: "4px 10px", fontSize: 12 }} onClick={() => markPaid(p)}>Mark paid</button>} <button className="btn btn-ghost" style={{ padding: "4px 8px", fontSize: 12 }} onClick={() => del(p)}>🗑️</button></td></tr>; })}</tbody></table></div>}
+                </div>
+                {f && <div className="modal-overlay"><div className="modal" style={{ maxWidth: 560, maxHeight: "90vh", overflowY: "auto" }}>
+                    <h3>🧾 Add a supplier bill</h3>
+                    <div className="form-group"><label>Date</label><input type="date" value={f.Date} onChange={e => setF({ ...f, Date: e.target.value })} /></div>
+                    <div className="form-group"><label>Supplier</label><input list="sup-list" value={f.Supplier} onChange={e => setF({ ...f, Supplier: e.target.value })} placeholder="e.g. Fresh Veg Traders" /><datalist id="sup-list">{suppliers.map(s => <option key={s} value={s} />)}</datalist></div>
+                    <div className="form-group"><label>What was bought (optional)</label><input value={f.Description} onChange={e => setF({ ...f, Description: e.target.value })} /></div>
+                    <div className="form-group"><label>Bill total</label><input type="number" value={f.Amount} onChange={e => setF({ ...f, Amount: e.target.value })} /></div>
+                    <div className="form-group"><label>Payment</label><select value={f.Paid} onChange={e => setF({ ...f, Paid: e.target.value })}><option value="full">Paid in full now</option><option value="part">Part paid</option><option value="none">Not paid yet (credit)</option></select></div>
+                    {f.Paid === "part" && <div className="form-group"><label>Amount paid now</label><input type="number" value={f.PaidAmount} onChange={e => setF({ ...f, PaidAmount: e.target.value })} /></div>}
+                    {f.Paid !== "none" && <div className="form-group"><label>Paid by</label><select value={f.Method} onChange={e => setF({ ...f, Method: e.target.value })}><option>Cash</option><option>Bank</option><option>Card</option></select></div>}
+                    {f.Paid !== "full" && <div className="form-group"><label>Balance due on</label><input type="date" value={f.DueDate} onChange={e => setF({ ...f, DueDate: e.target.value })} /></div>}
+                    <div style={{ fontWeight: 700, fontSize: 13, margin: "10px 0 4px" }}>Add to stock (optional)</div>
+                    {f.lines.map((l, i) => <div key={i} style={{ display: "flex", gap: 6, marginBottom: 6 }}>
+                        <select value={l.id} onChange={e => { const it = d.stock.find(x => x.ItemID === e.target.value); setF({ ...f, lines: f.lines.map((x, j) => j === i ? { ...x, id: e.target.value, name: it ? it.Name : "", price: it ? it.Cost || "" : "" } : x) }); }} style={{ flex: 2 }}><option value="">Item…</option>{d.stock.map(s => <option key={s.ItemID} value={s.ItemID}>{s.Name} ({s.Unit})</option>)}</select>
+                        <input type="number" placeholder="Qty" value={l.qty} onChange={e => setLine(i, "qty", e.target.value)} style={{ width: 70 }} />
+                        <input type="number" placeholder="Price each" value={l.price} onChange={e => setLine(i, "price", e.target.value)} style={{ width: 90 }} />
+                        <button className="btn btn-ghost" onClick={() => setF({ ...f, lines: f.lines.filter((_, j) => j !== i) })}>✕</button></div>)}
+                    <button className="btn btn-ghost" style={{ fontSize: 12 }} onClick={() => setF({ ...f, lines: [...f.lines, { id: "", name: "", qty: "", price: "" }] })}>+ Add a stock line</button>
+                    {f.lines.length > 0 && <label style={{ display: "flex", gap: 8, alignItems: "center", fontSize: 13, marginTop: 8 }}><input type="checkbox" checked={f.upCost} onChange={e => setF({ ...f, upCost: e.target.checked })} /> Update each item's cost to this price</label>}
+                    {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, margin: "8px 0" }}>{msg}</div>}
+                    <div className="modal-actions"><button className="btn btn-ghost" onClick={() => setF(null)}>Cancel</button><button className="btn btn-primary" onClick={save} disabled={busy}>{busy ? "Saving..." : "✓ Save bill"}</button></div>
+                </div></div>}
+            </div>
+        );
+    }
+
+    // ── Payroll (hours from clock-ins × hourly rate) ──
+    function PayrollTab({ d, reload }) {
+        const F = FIN(), g = window.POS_GAPI, money = (n) => d.currency + Math.round(n || 0).toLocaleString();
+        const [month, setMonth] = useState(dkey(new Date()).slice(0, 7)), [rates, setRates] = useState({}), [busy, setBusy] = useState(false);
+        const names = [...new Set([...d.clockings.map(c => c.StaffName), ...d.payRates.map(r => r.StaffName)].filter(Boolean))].sort();
+        const rateOf = (n) => rates[n] !== undefined ? rates[n] : ((d.payRates.find(r => r.StaffName === n) || {}).HourlyRate || "");
+        const hours = (n) => d.clockings.filter(c => c.StaffName === n && String(c.Date).slice(0, 7) === month).reduce((a, c) => a + (parseFloat(c.TotalHours) || 0), 0);
+        const rows = names.map(n => ({ n, h: hours(n), r: parseFloat(rateOf(n)) || 0 })).filter(x => x.h > 0 || x.r > 0);
+        const total = rows.reduce((a, x) => a + x.h * x.r, 0), ename = "Wages " + month + " (payroll)";
+        const done = d.manual.some(e => e.Name === ename);
+        const saveRate = async (n) => {
+            const v = rates[n]; if (v === undefined) return; const ex = d.payRates.find(r => r.StaffName === n);
+            try { if (ex) await g.updateRow("PayRates", 0, ex.RateID, { HourlyRate: String(v) }); else await g.appendRow("PayRates", [g.uid("RATE"), n, String(v), ""]); F.audit("Manager", "Pay rate", n + " " + v + "/hour"); await reload(); setRates(r => { const c = { ...r }; delete c[n]; return c; }); } catch (e) { alert(e.message); }
+        };
+        const addCost = async () => {
+            if (!(total > 0)) return; setBusy(true);
+            try { await g.appendRow("Expenses", [g.uid("EXP"), ename, "Wages", String(Math.round(total)), "once", month + "-28", "", "From payroll"]); F.audit("Manager", "Payroll to costs", ename + " " + money(total)); await reload(); } catch (e) { alert(e.message); }
+            setBusy(false);
+        };
+        const csv = () => { const t = "Staff,Hours,Hourly rate,Pay\n" + rows.map(x => [x.n, x.h.toFixed(2), x.r, (x.h * x.r).toFixed(2)].join(",")).join("\n"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([t], { type: "text/csv" })); a.download = "payroll-" + month + ".csv"; a.click(); };
+        return (
+            <div style={finCard}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}><b style={{ fontSize: 16 }}>👥 Payroll</b><input type="month" value={month} onChange={e => setMonth(e.target.value)} style={{ padding: 6, border: "1.5px solid #ddd", borderRadius: 8 }} /><button className="btn btn-ghost" style={{ marginLeft: "auto" }} onClick={csv}>⬇️ CSV</button></div>
+                {rows.length === 0 ? <div style={{ color: "#888", padding: 16, textAlign: "center" }}>No clocked hours for this month. Staff hours come from the Team app clock-in.</div> :
+                    <div style={{ overflowX: "auto" }}><table className="data-table" style={{ fontSize: 13 }}><thead><tr><th>Staff</th><th>Hours</th><th>Rate / hour</th><th>Pay</th></tr></thead><tbody>{rows.map(x => <tr key={x.n}><td><b>{x.n}</b></td><td>{x.h.toFixed(2)}</td>
+                        <td><input type="number" value={rateOf(x.n)} onChange={e => setRates({ ...rates, [x.n]: e.target.value })} onBlur={() => saveRate(x.n)} style={{ width: 90, padding: 5, border: "1.5px solid #ddd", borderRadius: 6 }} /></td><td style={{ fontWeight: 800 }}>{money(x.h * x.r)}</td></tr>)}
+                        <tr><td colSpan={3} style={{ textAlign: "right", fontWeight: 800 }}>Total wages</td><td style={{ fontWeight: 800 }}>{money(total)}</td></tr></tbody></table></div>}
+                <div style={{ marginTop: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                    <button className="btn btn-primary" disabled={busy || done || !(total > 0)} onClick={addCost}>{done ? "✓ Already in running costs" : "Add to running costs"}</button>
+                    <span style={{ fontSize: 12, color: "#888" }}>Adds one "Wages" cost for the month so profit shows it. If you already enter wages by hand under Running costs, don't add this too.</span>
+                </div>
+                <div style={{ fontSize: 12, color: "#888", marginTop: 8 }}>Tips are not recorded by the till, so this covers wages only.</div>
+            </div>
+        );
+    }
+
+    // ── Tax / VAT report ──
+    function TaxTab({ d }) {
+        const F = FIN(), money = (n) => d.currency + (Math.round((n || 0) * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 });
+        const now = new Date(), [from, setFrom] = useState(dkey(new Date(now.getFullYear(), now.getMonth(), 1))), [to, setTo] = useState(dkey(now));
+        const rate = (parseFloat(d.set.tax_rate) || 0) * 100;
+        const days = {};
+        const day = (k) => (days[k] = days[k] || { k, orders: 0, gross: 0, tax: 0, rg: 0, rt: 0 });
+        d.orders.filter(o => F.live(o)).forEach(o => { const k = dkey(new Date(o.OrderTime)); if (k < from || k > to) return; const r = day(k); r.orders++; r.gross += parseFloat(o.Total) || 0; r.tax += parseFloat(o.Tax) || 0; });
+        d.refunds.forEach(x => { const k = String(x.Date).slice(0, 10); if (k < from || k > to) return; const r = day(k); r.rg += parseFloat(x.Amount) || 0; r.rt += parseFloat(x.Tax) || 0; });
+        const list = Object.values(days).sort((a, b) => a.k.localeCompare(b.k));
+        const sum = (f) => list.reduce((a, r) => a + f(r), 0);
+        const gross = sum(r => r.gross) - sum(r => r.rg), tax = sum(r => r.tax) - sum(r => r.rt);
+        const csv = () => { const t = "Date,Orders,Sales (incl. tax),Tax collected,Refunds,Refunded tax,Net sales,Net tax\n" + list.map(r => [r.k, r.orders, r.gross.toFixed(2), r.tax.toFixed(2), r.rg.toFixed(2), r.rt.toFixed(2), (r.gross - r.rg).toFixed(2), (r.tax - r.rt).toFixed(2)].join(",")).join("\n"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([t], { type: "text/csv" })); a.download = "tax-report-" + from + "-to-" + to + ".csv"; a.click(); };
+        return (
+            <div style={finCard}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}><b style={{ fontSize: 16 }}>🧮 Tax report</b>
+                    <input type="date" value={from} onChange={e => setFrom(e.target.value)} style={{ padding: 6, border: "1.5px solid #ddd", borderRadius: 8 }} /> to <input type="date" value={to} onChange={e => setTo(e.target.value)} style={{ padding: 6, border: "1.5px solid #ddd", borderRadius: 8 }} />
+                    <button className="btn btn-ghost" style={{ marginLeft: "auto" }} onClick={csv}>⬇️ CSV</button></div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))", gap: 12, marginBottom: 14 }}>
+                    <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><div style={{ fontSize: 12, color: "#666" }}>Net sales (after refunds)</div><div style={{ fontSize: 20, fontWeight: 800 }}>{money(gross)}</div></div>
+                    <div style={{ background: "#fef3c7", borderRadius: 10, padding: 12 }}><div style={{ fontSize: 12, color: "#666" }}>Tax to pay ({rate ? rate.toFixed(rate % 1 ? 1 : 0) + "%" : "rate"})</div><div style={{ fontSize: 20, fontWeight: 800 }}>{money(tax)}</div></div>
+                    <div style={{ background: "#f8fafc", borderRadius: 10, padding: 12 }}><div style={{ fontSize: 12, color: "#666" }}>Sales before tax</div><div style={{ fontSize: 20, fontWeight: 800 }}>{money(gross - tax)}</div></div>
+                </div>
+                {list.length === 0 ? <div style={{ color: "#888", padding: 14, textAlign: "center" }}>No sales in this period.</div> :
+                    <div style={{ overflowX: "auto" }}><table className="data-table" style={{ fontSize: 13 }}><thead><tr><th>Date</th><th>Orders</th><th>Sales</th><th>Tax</th><th>Refunds</th><th>Net tax</th></tr></thead><tbody>{list.map(r => <tr key={r.k}><td>{r.k}</td><td>{r.orders}</td><td>{money(r.gross)}</td><td>{money(r.tax)}</td><td style={{ color: r.rg ? "#b91c1c" : undefined }}>{r.rg ? "- " + money(r.rg) : ""}</td><td style={{ fontWeight: 700 }}>{money(r.tax - r.rt)}</td></tr>)}</tbody></table></div>}
+                <div style={{ fontSize: 11.5, color: "#888", marginTop: 8 }}>Cancelled orders are left out. Discounts are already taken off the order total. Check the rate and filing rules with your accountant.</div>
+            </div>
+        );
+    }
+
+    // ── Stock & waste report ──
+    function StockWasteTab({ d }) {
+        const money = (n) => d.currency + Math.round(n || 0).toLocaleString(), num = (x) => parseFloat(x) || 0;
+        const [month, setMonth] = useState(dkey(new Date()).slice(0, 7)), today = dkey(new Date());
+        const w = d.wastage.filter(x => String(x.Date).slice(0, 7) === month);
+        const by = (arr, key, val) => { const m = {}; arr.forEach(x => { const k = x[key] || "—"; m[k] = (m[k] || 0) + val(x); }); return Object.entries(m).sort((a, b) => b[1] - a[1]); };
+        const wTotal = w.reduce((a, x) => a + num(x.Cost), 0), byReason = by(w, "Reason", x => num(x.Cost)), byItem = by(w, "ItemName", x => num(x.Cost)).slice(0, 8);
+        const bm = {}; d.stockTake.filter(t => String(t.Date).slice(0, 7) === month).forEach(t => { (bm[t.Batch] = bm[t.Batch] || []).push(t); });
+        const batches = Object.entries(bm).sort((a, b) => b[0].localeCompare(a[0])).map(([b, rs]) => ({ b, date: rs[0].Date, time: rs[0].Time, by: rs[0].CountedBy, n: rs.length, loss: rs.reduce((a, t) => a + (num(t.Cost) < 0 ? -num(t.Cost) : 0), 0), diffs: rs.filter(t => num(t.Diff) !== 0) }));
+        const countedToday = d.stockTake.some(t => String(t.Date).slice(0, 10) === today);
+        const lossTotal = batches.reduce((a, x) => a + x.loss, 0);
+        return (
+            <div>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 12, flexWrap: "wrap" }}><input type="month" value={month} onChange={e => setMonth(e.target.value)} style={{ padding: 6, border: "1.5px solid #ddd", borderRadius: 8 }} />
+                    <span style={{ background: countedToday ? "#dcfce7" : "#fef3c7", color: countedToday ? "#15803d" : "#92400e", padding: "5px 12px", borderRadius: 14, fontWeight: 700, fontSize: 13 }}>{countedToday ? "✓ Stock counted today" : "⚠️ Stock not counted today yet"}</span></div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(170px,1fr))", gap: 12, marginBottom: 14 }}>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>Wasted this month</div><div style={{ fontSize: 22, fontWeight: 800, color: "#b91c1c" }}>{money(wTotal)}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>Missing stock (counts)</div><div style={{ fontSize: 22, fontWeight: 800, color: "#b45309" }}>{money(lossTotal)}</div></div>
+                    <div style={finCard}><div style={{ fontSize: 12, color: "#666" }}>Total stock loss</div><div style={{ fontSize: 22, fontWeight: 800 }}>{money(wTotal + lossTotal)}</div></div>
+                </div>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(280px,1fr))", gap: 12, marginBottom: 14 }}>
+                    <div style={finCard}><b>By reason</b>{byReason.length ? byReason.map(([k, v]) => <div key={k} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "4px 0", borderBottom: "1px solid #f3f4f6" }}><span>{k}</span><b>{money(v)}</b></div>) : <div style={{ color: "#888", fontSize: 13, paddingTop: 6 }}>Nothing wasted.</div>}</div>
+                    <div style={finCard}><b>Most wasted items</b>{byItem.length ? byItem.map(([k, v]) => <div key={k} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "4px 0", borderBottom: "1px solid #f3f4f6" }}><span>{k}</span><b>{money(v)}</b></div>) : <div style={{ color: "#888", fontSize: 13, paddingTop: 6 }}>Nothing wasted.</div>}</div>
+                </div>
+                <div style={finCard}><b>End-of-day counts</b>{batches.length === 0 ? <div style={{ color: "#888", fontSize: 13, paddingTop: 6 }}>No counts this month.</div> : batches.map(x => <details key={x.b} style={{ borderBottom: "1px solid #f3f4f6", padding: "6px 0" }}><summary style={{ cursor: "pointer", fontSize: 13 }}><b>{String(x.date).slice(0, 10)}</b> {new Date(x.time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · {x.by} · {x.n} items · <span style={{ color: x.loss ? "#b91c1c" : "#15803d", fontWeight: 700 }}>{x.loss ? "missing " + money(x.loss) : "no losses"}</span></summary>
+                    {x.diffs.map(t => <div key={t.TakeID} style={{ fontSize: 12.5, color: "#555", padding: "2px 0 2px 14px" }}>{t.ItemName}: system {t.SystemQty} → counted {t.CountedQty} {t.Unit} ({num(t.Diff) > 0 ? "+" : ""}{t.Diff}, {money(num(t.Cost))})</div>)}</details>)}</div>
+                <div style={{ ...finCard, marginTop: 12 }}><b>Waste entries</b>{w.length === 0 ? <div style={{ color: "#888", fontSize: 13, paddingTop: 6 }}>None.</div> : <div style={{ overflowX: "auto" }}><table className="data-table" style={{ fontSize: 13, marginTop: 6 }}><thead><tr><th>Date</th><th>Item</th><th>Qty</th><th>Reason</th><th>By</th><th>Cost</th></tr></thead><tbody>{[...w].sort((a, b) => String(b.Time).localeCompare(String(a.Time))).map(x => <tr key={x.WasteID}><td>{String(x.Date).slice(0, 10)}</td><td>{x.ItemName}</td><td>{x.Qty} {x.Unit}</td><td>{x.Reason}{x.Notes ? " — " + x.Notes : ""}</td><td>{x.RecordedBy}</td><td>{money(num(x.Cost))}</td></tr>)}</tbody></table></div>}</div>
+            </div>
+        );
+    }
+
+    // ── Audit log ──
+    function AuditTab({ d }) {
+        const [q, setQ] = useState(""), [lim, setLim] = useState(100);
+        const all = [...d.audit].sort((a, b) => String(b.Time).localeCompare(String(a.Time)));
+        const f = all.filter(x => !q || (x.Who + " " + x.Action + " " + x.Detail).toLowerCase().includes(q.toLowerCase()));
+        return (
+            <div style={finCard}>
+                <div style={{ display: "flex", gap: 10, alignItems: "center", marginBottom: 10 }}><b style={{ fontSize: 16 }}>🕵️ Audit log</b><input placeholder="Search name or action…" value={q} onChange={e => setQ(e.target.value)} style={{ marginLeft: "auto", padding: 7, border: "1.5px solid #ddd", borderRadius: 8, minWidth: 200 }} /></div>
+                {f.length === 0 ? <div style={{ color: "#888", padding: 14, textAlign: "center" }}>Nothing recorded yet. Refunds, discounts, voids, petty cash, stock counts, waste, bills and day-end closes are all logged here with who did them.</div> :
+                    <div style={{ overflowX: "auto" }}><table className="data-table" style={{ fontSize: 13 }}><thead><tr><th>When</th><th>Who</th><th>What</th><th>Details</th></tr></thead><tbody>{f.slice(0, lim).map(x => <tr key={x.LogID}><td style={{ whiteSpace: "nowrap" }}>{new Date(x.Time).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" })}</td><td>{x.Who}</td><td><b>{x.Action}</b></td><td>{x.Detail}</td></tr>)}</tbody></table></div>}
+                {f.length > lim && <button className="btn btn-ghost" style={{ marginTop: 8 }} onClick={() => setLim(lim + 200)}>Show more</button>}
+            </div>
+        );
+    }
+
+    // ── Money page: Running costs · Equipment · Loans · Earn-back ──
+    function ExpensesPage() {
+        const [d, reload] = useFinance(); const [tab, setTab] = useState("costs");
+        if (!d) return <div style={{ padding: 20, textAlign: "center", color: "#888" }}>Loading...</div>;
+        const tabs = [["costs", "💸 Running costs"], ["equipment", "🛠️ Equipment"], ["loans", "🏦 Loans"], ["earn", "📈 Earn-back & payoff"], ["bills", "🧾 Supplier bills"], ["payroll", "👥 Payroll"], ["tax", "🧮 Tax report"], ["stockw", "📦 Stock & waste"], ["audit", "🕵️ Audit log"]];
+        return (
+            <>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 16 }}>{tabs.map(([k, l]) => <button key={k} onClick={() => setTab(k)} className={"btn " + (tab === k ? "btn-primary" : "btn-ghost")} style={{ padding: "8px 16px" }}>{l}</button>)}</div>
+                {tab === "costs" && <RunningCostsTab d={d} reload={reload} />}
+                {tab === "equipment" && <EquipmentTab d={d} reload={reload} />}
+                {tab === "loans" && <LoansTab d={d} reload={reload} />}
+                {tab === "earn" && <EarnbackTab d={d} />}
+                {tab === "bills" && <BillsTab d={d} reload={reload} />}
+                {tab === "payroll" && <PayrollTab d={d} reload={reload} />}
+                {tab === "tax" && <TaxTab d={d} />}
+                {tab === "stockw" && <StockWasteTab d={d} />}
+                {tab === "audit" && <AuditTab d={d} />}
             </>
         );
     }
@@ -3225,5 +3991,6 @@
   paint(); (d.body || el).appendChild(b);
 })();
 </script>
+<script>setTimeout(function(){ if (window.POS_STOCKFLAG) POS_STOCKFLAG({ canMark: true }); }, 4000);</script>
 </body>
 </html>
