@@ -506,6 +506,7 @@ var STATE = {
   queueIntervalId : null,
   gateState       : "none",
   inFlightFinished: {},
+  extrasDone: {},
   recipesCache    : {},
   lastActivity    : Date.now()
 };
@@ -980,6 +981,7 @@ function buildQueueFromOrders(orders) {
           key           : uniqueItemKey,
           orderId       : orderId,
           itemIdx       : itemIdx,
+          sibling       : orderItems.filter(function(o){ return (o.name||o.Name||o.dish||"") === dishName; }).length > 1,
           table         : tableNo,
           online        : onlineType(order),
           tableText     : tableText(order),
@@ -988,6 +990,7 @@ function buildQueueFromOrders(orders) {
           totalOrdered  : totalQty,
           alreadyServed : preparedQty,
           note          : item.note || item.Notes || orderNotes,
+          extrasList    : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o;})(Array.isArray(item.extras) ? item.extras : []),
           extras        : (function(a){var m={},o=[];a.forEach(function(x){var k=x.id||x.name;if(m[k])m[k].n++;else{m[k]={name:x.name,n:1};o.push(m[k]);}});return o.map(function(g){return (g.n>1?g.n+"× ":"")+g.name;}).join(", ");})(Array.isArray(item.extras) ? item.extras : []),
           chef          : item.chef || "",
           status        : itemStatus,
@@ -999,6 +1002,39 @@ function buildQueueFromOrders(orders) {
     }
   });
   return items;
+}
+
+// ── EXTRAS: clear per-portion + total list with tick boxes so nothing is forgotten ──
+function extrasTotals(item) {
+  var q = item.qty || 1;
+  return (item.extrasList || []).map(function(g, i) { return { i: i, name: g.name, each: g.n, total: g.n * q }; });
+}
+function extrasBoxHtml(item) {
+  var list = extrasTotals(item);
+  if (!list.length) return "";
+  var q = item.qty || 1, st = (STATE.extrasDone[item.key] = STATE.extrasDone[item.key] || {});
+  var allDone = list.every(function(x) { return st[x.i]; });
+  return '<div style="background:#2e1065;border:3px solid #a78bfa;border-radius:14px;padding:14px 16px;margin:10px 0;">' +
+    '<div style="font-size:18px;font-weight:900;color:#ddd6fe;">➕ EXTRAS TO ADD ' + (allDone ? '<span style="color:#4ade80">— all added ✓</span>' : '<span style="color:#fbbf24">— tick each one when added</span>') + '</div>' +
+    '<div style="font-size:13px;color:#c4b5fd;margin:2px 0 8px;">' + (q > 1 ? 'Making ' + q + ' portions — every portion gets the extras below (totals shown for all ' + q + ').' : 'For this 1 portion.') + '</div>' +
+    list.map(function(x) {
+      var on = !!st[x.i];
+      return '<div onclick="toggleExtra(\'' + item.key.replace(/'/g, "\\'") + '\',' + x.i + ')" style="display:flex;align-items:center;gap:12px;padding:10px 12px;margin-top:6px;border-radius:10px;cursor:pointer;background:' + (on ? '#14532d' : '#4c1d95') + ';">' +
+        '<span style="font-size:26px;">' + (on ? '✅' : '⬜') + '</span>' +
+        '<span style="font-size:20px;font-weight:900;color:#fff;flex:1;">' + x.name + '</span>' +
+        '<span style="font-size:15px;color:#ddd6fe;text-align:right;">' + x.each + ' per portion' + (q > 1 ? '<br><b style="font-size:20px;color:#fde68a;">TOTAL ' + x.total + '</b>' : '') + '</span>' +
+      '</div>';
+    }).join("") +
+  '</div>';
+}
+function toggleExtra(key, i) {
+  var st = (STATE.extrasDone[key] = STATE.extrasDone[key] || {});
+  st[i] = !st[i];
+  if (typeof renderRecipe === "function") renderRecipe();
+}
+function extrasMissing(item) {
+  var st = STATE.extrasDone[item.key] || {};
+  return (item.extrasList || []).filter(function(g, i) { return !st[i]; });
 }
 
 function renderQueue() {
@@ -1038,7 +1074,8 @@ function renderQueue() {
         (item.qty > 1 ? '<span class="qty-pill">x' + item.qty + '</span> ' : '') +
         item.dish + ' ' + reorderBadge +
       '</div>' +
-      (item.extras ? '<div class="qi-note" style="color:#c4b5fd;font-weight:800;">➕ EXTRA: ' + item.extras + '</div>' : '') +
+      (!item.extras && item.sibling ? '<div class="qi-note" style="color:#fff;background:#475569;border-radius:6px;padding:4px 8px;font-weight:800;">PLAIN — no extras' + (item.qty > 1 ? ' (' + item.qty + ')' : '') + '</div>' : '') +
+      (item.extras ? '<div class="qi-note" style="color:#fff;background:#6d28d9;border-radius:6px;padding:4px 8px;font-weight:800;">➕ EXTRAS' + (item.qty > 1 ? ' (on each of ' + item.qty + ')' : '') + ': ' + item.extras + '</div>' : '') +
       (item.note ? '<div class="qi-note">⚠️ ' + item.note + '</div>' : '') +
       timerBadgeHtml +
     '</div>';
@@ -1428,6 +1465,11 @@ function stopCookingTimer() {
 
 function confirmRecipeFinished() {
   resetActivity();
+  var cur = STATE.queue.filter(function(q) { return q.key === STATE.selectedKey; })[0];
+  if (cur) {
+    var miss = extrasMissing(cur);
+    if (miss.length && !confirm("⚠️ Extras not ticked yet:\n\n" + miss.map(function(g) { return "• " + g.name + " (" + g.n * (cur.qty || 1) + " total)"; }).join("\n") + "\n\nFinish anyway?")) return;
+  }
   var btns = document.querySelectorAll(".bt-confirm-finish, .bt-controls button");
   btns.forEach(function(b){ b.disabled = true; b.textContent = "Finishing..."; });
 
@@ -1482,6 +1524,7 @@ function renderRecipe() {
         '<div class="ns-icon">📋</div>' +
         '<div class="ns-title">No recipe found in database for ' + item.dish + '</div>' +
         '<p style="font-size:13px;margin-top:8px;max-width:380px;color:#8b949e">Add step-by-step instructions in the Recipes section of the manager portal.</p>' +
+        '<div style="width:100%;max-width:520px;text-align:left;margin-top:14px;">' + extrasBoxHtml(item) + '</div>' +
         '<div style="display:flex; gap:12px; margin-top:24px;">' +
           '<button class="bt-confirm-finish" style="font-size:14px; padding:12px 28px;" onclick="confirmRecipeFinished()">✅ Confirm Finish</button>' +
           '<button class="bt-reject-dish" style="font-size:14px; padding:12px 20px;" onclick="rejectAndReleaseDish()">✋ Release</button>' +
@@ -1527,6 +1570,7 @@ function renderRecipe() {
           (qty > 1 ? '<div class="batch-pill">🔥 BATCH SIZE: ' + qty + ' PORTIONS</div>' : '') +
           '<div class="gate-sub">Confirm scaled ingredients for <strong>' + (qty > 1 ? qty + '× ' : '') + item.dish + '</strong>:</div>' +
           '<div class="ing-check-list">' + ingsHtml + '</div>' +
+          extrasBoxHtml(item) +
           '<button class="gate-btn" onclick="toggleAutoCooking();">✅ Yes, Ready to Cook</button>' +
         '</div>' +
       '</div>';
@@ -1556,7 +1600,7 @@ function renderRecipe() {
           '<div style="text-align:left">' +
             '<div class="bt-label" style="margin-bottom:2px">Interactive Cooking Dashboard</div>' +
             '<div style="font-size:16px; color:#f39c12; font-weight:800;">' + (qty > 1 ? qty + '× ' : '') + item.dish + ' · ' + (item.tableText || ('Table ' + item.table)) + '</div>' +
-            (item.extras ? '<div style="font-size:13px;color:#c4b5fd;font-weight:800;">➕ EXTRA: ' + item.extras + '</div>' : '') +
+            (item.extras ? '<div style="font-size:14px;color:#fff;background:#6d28d9;border-radius:6px;padding:3px 8px;margin-top:3px;display:inline-block;font-weight:800;">➕ EXTRAS' + (qty > 1 ? ' on each of ' + qty : '') + ': ' + item.extras + '</div>' : '') +
             '<div style="font-size:12px; color:#8b949e; margin-top:2px;">⏱ Total Recipe Remaining: <strong>' + totalTimeDisp + '</strong></div>' +
           '</div>' +
           '<div style="display:flex; align-items:center; gap:12px;">' +
@@ -1583,6 +1627,7 @@ function renderRecipe() {
           '<div class="focus-step-desc">' + currentStep.description + '</div>' +
           (currentStep.tip ? '<div class="focus-step-tip">💡 Chef Tip: ' + currentStep.tip + '</div>' : '') +
         '</div>' +
+        extrasBoxHtml(item) +
         '<div class="section-lbl">Recipe Steps Timeline</div>' +
         '<div class="timeline-track">' +
           r.steps.map(function(st, i) {
@@ -1622,6 +1667,7 @@ function renderRecipe() {
         '<button class="gate-btn" style="padding:12px 24px; font-size:14px; width:auto;" onclick="STATE.gateState = \'hygiene\'; renderRecipe();">🔥 START COOKING' + (qty > 1 ? ' (' + qty + 'x)' : '') + '</button>' +
       '</div>' +
     '</div>' +
+    extrasBoxHtml(item) +
     '<div class="recipe-content">' +
       '<div class="steps-section">' +
         '<div class="section-lbl">Preparation Steps</div>' +
