@@ -8,6 +8,8 @@
     <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
     <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
     <script src="pos-config.js"></script>
+    <script src="pos-finance.js"></script>
+    <script src="pos-stock.js"></script>
     <script src="pos-api.js"></script>
     <script src="pos-gapi.js"></script>
     <script src="pos-auth.js"></script>
@@ -41,7 +43,7 @@
         }
 
         .mode-tab {
-            padding: 7px 16px;
+            padding: 7px 12px;
             border: none;
             border-radius: 9px;
             font-size: 13px;
@@ -68,7 +70,7 @@
             display: grid;
             grid-template-columns: 310px 1fr 450px;
             gap: 14px;
-            height: calc(100vh - 96px);
+            height: calc(100vh - 96px - var(--bar, 0px));
         }
 
         .panel {
@@ -140,35 +142,46 @@
 
         /* LEFT SIDEBAR SELECTOR */
         .left-tab-bar {
-            display: flex;
-            gap: 4px;
-            background: #f1f5f9;
-            padding: 3px;
-            border-radius: 9px;
-            margin-bottom: 10px;
-            flex-wrap: wrap;
+            display: grid;
+            grid-template-columns: 1fr 1fr;
+            gap: 8px;
+            margin-bottom: 12px;
+        }
+        .new-order-bar { display: flex; align-items: center; gap: 12px; background: #dc2626; color: #fff; padding: 10px 16px; border-radius: 14px; margin-bottom: 8px; min-height: 50px; animation: nobPulse 1.4s infinite; box-shadow: 0 3px 10px rgba(220,38,38,.35); }
+        .nob-title { font-size: 17px; font-weight: 800; white-space: nowrap; }
+        .nob-list { display: flex; gap: 8px; overflow-x: auto; flex: 1; }
+        .nob-chip { border: none; background: #fff; color: #b91c1c; font-weight: 800; font-size: 14px; padding: 8px 14px; border-radius: 10px; cursor: pointer; white-space: nowrap; }
+        @keyframes nobPulse { 0%,100% { background: #dc2626; } 50% { background: #f97316; } }
+        .mgr-tile { border: none; border-radius: 14px; padding: 18px 10px; font-size: 17px; font-weight: 800; cursor: pointer; display: flex; flex-direction: column; gap: 4px; align-items: center; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
+        .mgr-tile small { font-size: 11px; font-weight: 600; opacity: .8; }
+        .new-sale-btn {
+            width: 100%; padding: 18px 10px; margin-bottom: 10px; border: none; border-radius: 14px;
+            font-size: 19px; font-weight: 800; cursor: pointer; box-shadow: 0 2px 8px rgba(79,70,229,0.25);
         }
         .lt-btn {
-            flex: 1 1 45%;
-            padding: 6px;
-            border: none;
-            border-radius: 7px;
-            font-size: 11px;
+            padding: 18px 6px;
+            min-height: 66px;
+            border: 2px solid #e2e8f0;
+            border-radius: 14px;
+            background: #f8fafc;
+            line-height: 1.25;
+            font-size: 15px;
             font-weight: 700;
             cursor: pointer;
             color: #64748b;
-            background: transparent;
             transition: all 0.15s;
             text-align: center;
         }
         .lt-btn.active {
-            background: white;
-            color: #1e1b4b;
-            box-shadow: 0 1px 4px rgba(0,0,0,0.08);
+            background: #1e1b4b;
+            border-color: #1e1b4b;
+            color: white;
+            box-shadow: 0 2px 8px rgba(30,27,75,0.3);
         }
 
         /* ONLINE ORDERS (Customer App) */
         .lt-btn.online-tab { color:#7c3aed; }
+        .lt-btn.online-tab.active, .lt-btn.cash-tab.active { color:#fff; }
         .lt-btn.cash-tab { color:#b45309; }
         .lt-btn.cash-tab.has-cash { background:#f59e0b; color:white; }
         .lt-btn.online-tab.has-new { background:#a855f7; color:white; animation: onlinePulse 1.2s infinite; }
@@ -538,7 +551,7 @@
     <div id="printable-receipt-slip" style="display: none;"></div>
 
     <script type="text/babel">
-        const { useState, useEffect } = React;
+        const { useState, useEffect, useRef } = React;
 
         function getPosApi() {
             return window.POS_GAPI || window.POS_API || null;
@@ -600,13 +613,13 @@
         const PAID_STATUSES = ["closed", "paid", "settled", "completed"];
         const VOID_STATUSES = ["cancelled", "canceled", "void"];
 
-        function buildZReport(orders, last) {
+        function buildZReport(orders, last, refunds, adjs) {
             const startOfToday = new Date(); startOfToday.setHours(0, 0, 0, 0);
             const cursorMs = last && last.cursor ? Date.parse(last.cursor) : startOfToday.getTime();
             const skip = new Set(last && last.ids ? last.ids : []);
             const rep = { from: new Date(cursorMs).toISOString(), to: new Date().toISOString(),
                 gross: 0, tax: 0, net: 0, count: 0, methods: {}, channels: {}, items: {}, hours: {},
-                voidCount: 0, voidValue: 0, open: [], awaiting: [], driverPay: 0, saleIds: [] };
+                voidCount: 0, voidValue: 0, open: [], awaiting: [], driverPay: 0, saleIds: [], refunds: [], refundTotal: 0, refundCash: 0, discounts: [], discountTotal: 0, voids: [] };
             (orders || []).forEach(o => {
                 const t = Date.parse(o.OrderTime || o.orderTime || "");
                 const id = o.OrderID || o.orderId;
@@ -639,12 +652,34 @@
                     r.qty += q; r.rev += q * (parseFloat(it.price) || 0);
                 });
             });
-            rep.net = rep.gross - rep.tax;
+            // refunds count on the day they are GIVEN (even if the order was paid earlier)
+            (refunds || []).forEach(r => {
+                const t = Date.parse(r.Time || ""); if (!(t >= cursorMs)) return;
+                const amt = parseFloat(r.Amount) || 0, tx = parseFloat(r.Tax) || 0, m = String(r.Method || "Cash");
+                rep.refunds.push({ id: r.RefundID, order: r.OrderID, amount: amt, method: m, reason: r.Reason || "", by: r.RefundedBy || "", time: r.Time });
+                rep.refundTotal += amt; rep.tax -= tx; if (/cash/i.test(m)) rep.refundCash += amt;
+            });
+            (adjs || []).forEach(a => {
+                const t = Date.parse(a.Time || ""); if (!(t >= cursorMs)) return;
+                const row = { order: a.OrderID, amount: parseFloat(a.Amount) || 0, detail: a.Detail || "", by: a.ApprovedBy || a.By || "" };
+                if (a.Type === "discount") { rep.discounts.push(row); rep.discountTotal += row.amount; } else if (a.Type === "void") rep.voids.push(row);
+            });
+            rep.net = rep.gross - rep.refundTotal - rep.tax;
             rep.avg = rep.count ? rep.gross / rep.count : 0;
             rep.top = Object.entries(rep.items).sort((a, b) => b[1].qty - a[1].qty).slice(0, 8).map(([name, v]) => ({ name, qty: v.qty, rev: v.rev }));
             const ph = Object.entries(rep.hours).sort((a, b) => b[1] - a[1])[0];
             rep.peakHour = ph ? String(ph[0]).padStart(2, "0") + ":00" : "";
             return rep;
+        }
+
+        function printRefundSlip(order, info, currency, shopName) {
+            const slip = document.getElementById("printable-receipt-slip"); if (!slip) return;
+            const f = (n) => (currency || "") + (Math.round((n || 0) * 100) / 100).toLocaleString(undefined, { minimumFractionDigits: 2 });
+            const row = (a, b) => `<div style="display:flex;justify-content:space-between;font-size:11px"><span>${a}</span><span>${b}</span></div>`;
+            slip.innerHTML = `<div style="text-align:center;margin-bottom:8px"><div style="font-size:15px;font-weight:bold">${(shopName || POS_SHOP.display()).toUpperCase()}</div><div style="font-size:13px;font-weight:bold;margin-top:4px">REFUND SLIP</div><div style="font-size:10px">${new Date().toLocaleString()}</div></div>
+                <div style="border-top:1px dashed #000;border-bottom:1px dashed #000;padding:6px 0">${row("Order", "#" + (order.OrderID || order.id || ""))}${(info.items || []).map(i => row(i.name + " x" + i.qty, f(i.amount))).join("")}${row("Reason", info.reason || "")}${row("Refund method", info.method)}${row("<b>REFUND TOTAL</b>", "<b>" + f(info.amount) + "</b>")}${info.tax ? row("Tax included", f(info.tax)) : ""}</div>
+                <div style="font-size:10px;margin-top:6px">Approved by: ${info.by || ""}</div><div style="margin-top:14px;font-size:10px">Customer signature: ____________________</div><div style="text-align:center;margin-top:10px;font-size:10px">— thank you —</div>`;
+            slip.style.display = "block"; window.print(); setTimeout(() => { slip.style.display = "none"; }, 1000);
         }
 
         function printZReport(rep, meta, currency, shopName) {
@@ -658,8 +693,33 @@
             const top = (rep.top || []).map(t => row(`${t.qty}x ${t.name}`, f(t.rev))).join("");
             const cash = meta.counted !== "" && meta.counted !== undefined ? `
                 <div style="border-top:1px dashed #000;margin:6px 0;padding-top:6px">
-                    ${row("Opening float", f(meta.float))}${row("Cash sales", f(meta.cashSales))}${meta.driverPay ? row("Driver pay kept", "- " + f(meta.driverPay)) : ""}${row("Expected in drawer", f(meta.expected), true)}
+                    ${row("Cash sales", f(meta.cashSales))}${meta.refundCash ? row("Cash refunds", "- " + f(meta.refundCash)) : ""}${meta.addedToFloat ? row("Moved to petty float", "- " + f(meta.addedToFloat)) : ""}${meta.driverPay ? row("Driver pay kept", "- " + f(meta.driverPay)) : ""}${row("Expected sales cash", f(meta.expected), true)}
                     ${row("Counted", f(meta.counted))}${row("Over / (short)", f(meta.variance), true)}
+                </div>` : "";
+            const refHtml = (rep.refunds || []).length ? `
+                <div style="border-top:1px dashed #000;margin:6px 0;padding-top:6px">
+                    <div style="font-weight:bold">REFUNDS</div>
+                    ${rep.refunds.map(r => row("#" + r.order + " " + (r.reason || "") + " (" + r.method + (r.by ? ", " + r.by : "") + ")", "- " + f(r.amount))).join("")}
+                </div>` : "";
+            const adjHtml = ((rep.discounts || []).length || (rep.voids || []).length) ? `
+                <div style="border-top:1px dashed #000;margin:6px 0;padding-top:6px">
+                    <div style="font-weight:bold">DISCOUNTS &amp; VOIDS</div>
+                    ${(rep.discounts || []).map(a => row("Discount #" + a.order + " " + (a.detail || "") + " (" + a.by + ")", "- " + f(a.amount))).join("")}
+                    ${(rep.voids || []).map(a => row("VOID #" + a.order + " " + (a.detail || "") + " (" + a.by + ")", f(a.amount))).join("")}
+                </div>` : "";
+            const fi = meta.floatInfo;
+            const floatHtml = fi ? `
+                <div style="border-top:1px dashed #000;margin:6px 0;padding-top:6px">
+                    <div style="font-weight:bold">PETTY CASH FLOAT</div>
+                    ${row("Opening float", f(fi.open))}
+                    ${fi.added.length ? fi.added.map(e => row("+ Added" + (e.note ? " (" + e.note + ")" : ""), f(e.amount))).join("") : ""}
+                    ${fi.paid.length ? fi.paid.map(e => row("- " + e.what + (e.who ? " (" + e.who + ")" : ""), f(e.amount))).join("") : row("- Paid out", f(0))}
+                    ${row("Float left (next day opens with)", f(fi.close), true)}
+                </div>` : "";
+            const corrHtml = (meta.corrections || []).length ? `
+                <div style="border-top:1px dashed #000;margin:6px 0;padding-top:6px">
+                    <div style="font-weight:bold">CORRECTIONS to earlier Z-Read</div>
+                    ${(meta.corrections || []).map(c => row(c.what + " (" + f(c.was) + " → " + f(c.now) + ")", (c.type === "in" ? c.now - c.was : c.was - c.now) >= 0 ? "+" + f(Math.abs(c.now - c.was)) : "-" + f(Math.abs(c.now - c.was)))).join("")}
                 </div>` : "";
             slip.innerHTML = `
                 <div style="text-align:center;margin-bottom:8px">
@@ -669,11 +729,11 @@
                     ${meta.by ? `<div style="font-size:10px">Closed by: ${meta.by}</div>` : ""}
                 </div>
                 <div style="border-top:1px dashed #000;border-bottom:1px dashed #000;padding:6px 0;margin-bottom:6px">
-                    ${row("Orders paid", rep.count)}${row("Gross sales", f(rep.gross), true)}${row("Tax", f(rep.tax))}${row("Net sales", f(rep.net))}${row("Average order", f(rep.avg))}
+                    ${row("Orders paid", rep.count)}${row("Gross sales", f(rep.gross), true)}${rep.refundTotal ? row("Refunds (" + rep.refunds.length + ")", "- " + f(rep.refundTotal)) : ""}${row("Tax", f(rep.tax))}${row("Net sales", f(rep.net))}${row("Average order", f(rep.avg))}
                 </div>
                 <div style="font-weight:bold">PAYMENTS</div>${methods || "<div>—</div>"}
                 <div style="font-weight:bold;margin-top:6px">SALES BY TYPE</div>${channels || "<div>—</div>"}
-                ${cash}
+                ${refHtml}${adjHtml}${cash}${floatHtml}${corrHtml}
                 <div style="font-weight:bold;margin-top:6px">TOP ITEMS</div>${top || "<div>—</div>"}
                 <div style="border-top:1px dashed #000;margin-top:6px;padding-top:6px;font-size:10px">
                     ${row("Cancelled orders", rep.voidCount + " / " + f(rep.voidValue))}
@@ -687,14 +747,368 @@
             setTimeout(() => { slip.style.display = "none"; }, 1000);
         }
 
+        // Plain-text copy of the Z-Read (same content as the printed slip) — saved to Drive after the day is closed.
+        function zReadText(rep, meta, currency, shopName) {
+            const W = 42, f = n => currency + " " + (Number(n) || 0).toFixed(2);
+            const line = (a, b) => { a = String(a); b = String(b); return a + " ".repeat(Math.max(1, W - a.length - b.length)) + b; };
+            const bar = "-".repeat(W), out = [];
+            const fmt = iso => new Date(iso).toLocaleString();
+            out.push((shopName || "Z-READ").toUpperCase(), "Z-READ #" + meta.n, "From: " + fmt(rep.from), "To:   " + fmt(meta.time), meta.by ? "Closed by: " + meta.by : "", bar);
+            out.push(line("Orders paid", rep.count), line("Gross sales", f(rep.gross)), ...(rep.refundTotal ? [line("Refunds (" + rep.refunds.length + ")", "- " + f(rep.refundTotal))] : []), line("Tax", f(rep.tax)), line("Net sales", f(rep.net)), line("Average order", f(rep.avg)), bar);
+            out.push("PAYMENTS"); Object.entries(rep.methods || {}).forEach(([k, v]) => out.push(line(k + " (" + v.count + ")", f(v.total))));
+            out.push("", "SALES BY TYPE"); Object.entries(rep.channels || {}).forEach(([k, v]) => out.push(line(k + " (" + v.count + ")", f(v.total))));
+            if ((rep.discounts || []).length || (rep.voids || []).length) { out.push(bar, "DISCOUNTS & VOIDS"); (rep.discounts || []).forEach(a => out.push(line("Discount #" + a.order + " " + (a.detail || "") + " (" + a.by + ")", "- " + f(a.amount)))); (rep.voids || []).forEach(a => out.push(line("VOID #" + a.order + " " + (a.detail || "") + " (" + a.by + ")", f(a.amount)))); }
+            if ((rep.refunds || []).length) { out.push(bar, "REFUNDS"); rep.refunds.forEach(r => out.push(line("#" + r.order + " " + (r.reason || "") + " (" + r.method + (r.by ? ", " + r.by : "") + ")", "- " + f(r.amount)))); }
+            if (meta.counted !== "" && meta.counted !== undefined) {
+                out.push(bar, "CASH DRAWER", line("Cash sales", f(meta.cashSales)));
+                if (meta.refundCash) out.push(line("Cash refunds", "- " + f(meta.refundCash)));
+                if (meta.addedToFloat) out.push(line("Moved to petty float", "- " + f(meta.addedToFloat)));
+                if (meta.driverPay) out.push(line("Driver pay kept", "- " + f(meta.driverPay)));
+                out.push(line("Expected sales cash", f(meta.expected)), line("Counted", f(meta.counted)), line("Over / (short)", f(meta.variance)));
+            }
+            const fi = meta.floatInfo;
+            if (fi) {
+                out.push(bar, "PETTY CASH FLOAT", line("Opening float", f(fi.open)));
+                fi.added.forEach(e => out.push(line("+ Added" + (e.note ? " (" + e.note + ")" : ""), f(e.amount))));
+                if (fi.paid.length) fi.paid.forEach(e => out.push(line("- " + e.what + (e.who ? " (" + e.who + ")" : ""), f(e.amount)))); else out.push(line("- Paid out", f(0)));
+                out.push(line("Float left (next day opens with)", f(fi.close)));
+            }
+            if ((meta.corrections || []).length) { out.push(bar, "CORRECTIONS to earlier Z-Read"); meta.corrections.forEach(c => out.push(line(c.what + " (" + f(c.was) + " -> " + f(c.now) + ")", f(c.now - c.was)))); }
+            out.push(bar, "TOP ITEMS"); (rep.top || []).forEach(t => out.push(line(t.qty + "x " + t.name, f(t.rev))));
+            out.push(bar, line("Cancelled orders", rep.voidCount + " / " + f(rep.voidValue)), line("Still open (not in this report)", (rep.open || []).length));
+            if (rep.peakHour) out.push(line("Busiest hour", rep.peakHour));
+            out.push("", "- end of report -");
+            return out.filter((x, i) => x !== "" || i > 0).join("\r\n") + "\r\n";
+        }
+        function zFileName(d) {
+            const p = n => String(n).padStart(2, "0");
+            return d.getFullYear() + "-" + p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + "-" + p(d.getMinutes()) + " Z-Read.txt";
+        }
+
+        // ════════════════════════════════════════════════════════════
+        // MANAGER TAB — petty cash. Pay out / cash in, behind the same manager PIN as the Z-Read.
+        // Entries flow straight into Running Costs (manager portal) and the next Z-Read.
+        // ════════════════════════════════════════════════════════════
+        // ════════════════════════════════════════════════════════════
+        // WHO MAY DO MANAGER-LEVEL THINGS AT THE TILL
+        // The manager PIN (never shared) allows everything. The manager can also give individual staff their own PIN
+        // (Manager portal → Staff → 🔑 Till access) allowing only the things ticked for that person.
+        // perm: "zread" | "petty" | "refund"
+        // ════════════════════════════════════════════════════════════
+        const PERM_COL = { zread: "CanZRead", petty: "CanPettyCash", refund: "CanRefund" };
+        async function verifyAccess(rawPin, perm) {
+            const api = getPosApi(), pin = String(rawPin || "").trim();
+            let lock = {}; try { lock = JSON.parse(localStorage.getItem("pos_pin_lock") || "{}"); } catch (e) {}
+            if (lock.until && Date.now() < lock.until) return { ok: false, msg: "Too many wrong PINs — wait " + Math.ceil((lock.until - Date.now()) / 1000) + " seconds." };
+            const fail = (msg) => { const n = (lock.n || 0) + 1; localStorage.setItem("pos_pin_lock", JSON.stringify(n >= 5 ? { n: 0, until: Date.now() + 60000 } : { n })); return { ok: false, msg }; };
+            if (!pin) return { ok: false, msg: "Enter the PIN." };
+            const v = await api.Settings.verifyPin(pin);
+            if (v && v.data && v.data.verified) { localStorage.removeItem("pos_pin_lock"); return { ok: true, who: "Manager", manager: true, perms: { zread: true, petty: true, refund: true, discount: true, void: true } }; }
+            let rows = []; try { rows = await api.getRows("TillAccess"); } catch (e) {}
+            const hit = window.POS_FIN.findAccess(rows, pin);
+            if (!hit) return fail("Wrong PIN.");
+            const extra = String(hit.Notes || ""); const perms = { zread: hit.CanZRead === "yes", petty: hit.CanPettyCash === "yes", refund: hit.CanRefund === "yes", discount: /discount/.test(extra), void: /void/.test(extra) };
+            localStorage.removeItem("pos_pin_lock");
+            if (perm && !perms[perm]) return { ok: false, msg: "Your PIN doesn't allow that. Ask the manager." };
+            return { ok: true, who: hit.StaffName, manager: false, perms };
+        }
+        // "Sam" at the till, approved by "Joe" → "Sam (approved by Joe)"
+        const withApprover = (staffName, acc) => (!acc || acc.manager || !acc.who || acc.who === staffName) ? (staffName || (acc && acc.who) || "Manager") : (staffName ? staffName + " (approved by " + acc.who + ")" : acc.who);
+
+        // ════════════════════════════════════════════════════════════
+        // REFUND — pick a paid order, tick what to refund (or the whole order), manager PIN every time.
+        // Saved in Refunds; shows on the Z-Read; cash refunds come out of the drawer; optionally puts food back in stock.
+        // ════════════════════════════════════════════════════════════
+        const REFUND_REASONS = ["Customer complaint", "Wrong order", "Food not served", "Overcharged", "Other"];
+        function RefundModal({ order, currency, staffName, onClose, onDone }) {
+            const api = getPosApi();
+            const f = n => currency + " " + (Number(n) || 0).toFixed(2);
+            const oid = order.OrderID || order.orderId;
+            const total = parseFloat(order.Total || order.total || 0) || 0, taxTot = parseFloat(order.Tax || order.tax || 0) || 0;
+            let items = []; try { items = typeof order.Items === "string" ? JSON.parse(order.Items) : (order.Items || []); } catch (e) {}
+            items = (items || []).filter(it => it && (it.name || it.Name)).map(it => ({ name: it.name || it.Name, qty: parseInt(it.qty || it.quantity || 1, 10) || 1, price: parseFloat(it.price || it.Price) || 0 }));
+            const [prior, setPrior] = useState(null);
+            const [sel, setSel] = useState({});
+            const [override, setOverride] = useState("");
+            const origMethod = (String(order.Notes || order.notes || "").match(/PAID\s+(Cash|Card)/i) || [])[1];
+            const [method, setMethod] = useState(origMethod ? origMethod[0].toUpperCase() + origMethod.slice(1).toLowerCase() : "Cash");
+            const [reason, setReason] = useState(REFUND_REASONS[0]);
+            const [note, setNote] = useState("");
+            const [restock, setRestock] = useState(false);
+            const [pin, setPin] = useState("");
+            const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false); const [done, setDone] = useState(null);
+            useEffect(() => { (async () => { try { setPrior((await api.getRows("Refunds")).filter(r => r.OrderID === oid)); } catch (e) { setPrior([]); } })(); }, []);
+            if (prior === null) return <div className="modal-overlay"><div className="modal-card"><div className="modal-body" style={{ padding: 40, textAlign: "center" }}>Loading…</div></div></div>;
+
+            const prevAmt = prior.reduce((a, r) => a + (parseFloat(r.Amount) || 0), 0);
+            const prevQty = {}; prior.forEach(r => { let a = []; try { a = JSON.parse(r.Items || "[]"); } catch (e) {} a.forEach(x => { prevQty[x.name] = (prevQty[x.name] || 0) + (parseInt(x.qty, 10) || 0); }); });
+            const left = Math.max(0, total - prevAmt);
+            // each line's remaining quantity (names repeated in an order share what has been refunded)
+            const used = {}; const lines = items.map((it, i) => { const done = Math.min(it.qty, Math.max(0, (prevQty[it.name] || 0) - (used[it.name] || 0))); used[it.name] = (used[it.name] || 0) + done; return { ...it, i, rem: it.qty - done }; });
+            const lineSum = items.reduce((a, it) => a + it.qty * it.price, 0), factor = lineSum > 0 ? total / lineSum : 1;   // spreads tax / fees across the lines
+            const picked = lines.filter(l => (sel[l.i] || 0) > 0);
+            const allRem = lines.every(l => (sel[l.i] || 0) === l.rem) && lines.some(l => l.rem > 0);
+            const computed = allRem ? left : Math.min(left, Math.round(picked.reduce((a, l) => a + sel[l.i] * l.price * factor, 0) * 100) / 100);
+            const amount = override !== "" ? Math.min(left, Math.max(0, parseFloat(override) || 0)) : computed;
+            const wholeOrder = () => { const n = {}; lines.forEach(l => { if (l.rem > 0) n[l.i] = l.rem; }); setSel(n); setOverride(""); };
+
+            const submit = async () => {
+                if (!(amount > 0)) { setMsg("Choose what to refund, or type an amount."); return; }
+                if (!note.trim() && reason === "Other") { setMsg("Please write the reason."); return; }
+                setBusy(true); setMsg("");
+                try {
+                    const acc = await verifyAccess(pin, "refund");
+                    if (!acc.ok) { setMsg(acc.msg); setBusy(false); return; }
+                    const now = new Date(), refTax = total > 0 ? Math.round(amount * taxTot / total * 100) / 100 : 0;
+                    const its = picked.map(l => ({ name: l.name, qty: sel[l.i], amount: Math.round(sel[l.i] * l.price * factor * 100) / 100 }));
+                    await api.appendRow("Refunds", [api.uid("RF"), oid, window.POS_FIN.ymd(now), now.toISOString(), amount, refTax, method, JSON.stringify(its), reason + (note.trim() ? " — " + note.trim() : ""), withApprover(staffName, acc), restock && its.length ? "yes" : "no", ""]);
+                    if (restock && its.length && api.restockItems) { try { await api.restockItems(its.map(x => ({ name: x.name, qty: x.qty }))); } catch (e) { console.error("Restock failed", e); } }
+                    setDone({ amount, method, tax: refTax, items: its, reason: reason + (note.trim() ? " — " + note.trim() : ""), by: withApprover(staffName, acc) });
+                    window.POS_FIN.audit(withApprover(staffName, acc), "Refund", "Order " + oid + " " + f(amount) + " " + method + " — " + reason);
+                    onDone && onDone();
+                } catch (e) { setMsg("Could not save the refund: " + e.message); }
+                setBusy(false);
+            };
+            const inp = { width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8, marginBottom: 8 };
+            return (
+                <div className="modal-overlay" onClick={onClose}>
+                    <div className="modal-card" style={{ maxWidth: 520 }} onClick={e => e.stopPropagation()}>
+                        <div className="modal-header"><div className="modal-title">↩️ Refund — order {oid}</div><button className="modal-close" onClick={onClose}>✕</button></div>
+                        <div className="modal-body">
+                            {done ? (
+                                <div style={{ textAlign: "center", padding: 20 }}>
+                                    <div style={{ fontSize: 40 }}>✅</div>
+                                    <div style={{ fontSize: 18, fontWeight: 800, margin: "8px 0" }}>Refund of {f(done.amount)} recorded</div>
+                                    <div style={{ fontSize: 14, color: "#555" }}>{done.method === "Cash" ? "Give the customer the cash from the drawer." : "Refund the amount back to the customer's card."}</div>
+                                    <button className="btn btn-ghost" style={{ marginTop: 14, marginRight: 8 }} onClick={() => printRefundSlip(order, done, currency, (typeof shopName !== "undefined" ? shopName : ""))}>🖨️ Print refund slip</button>
+                                    <button className="btn btn-primary" style={{ marginTop: 14 }} onClick={onClose}>Done</button>
+                                </div>
+                            ) : (<>
+                                <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 8 }}>Paid {f(total)}{prevAmt > 0 ? " · already refunded " + f(prevAmt) : ""} · can still refund <strong>{f(left)}</strong></div>
+                                {left <= 0 ? <div style={{ color: "#b91c1c", fontWeight: 700 }}>This order has already been fully refunded.</div> : (<>
+                                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 4 }}><strong style={{ fontSize: 13 }}>What is being refunded?</strong><button className="btn btn-ghost" style={{ padding: "3px 10px", fontSize: 12, width: "auto" }} onClick={wholeOrder}>Whole order</button></div>
+                                    {lines.map(l => (
+                                        <div key={l.i} style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "5px 0", borderBottom: "1px solid #f3f4f6", opacity: l.rem ? 1 : 0.4 }}>
+                                            <span style={{ fontSize: 14 }}>{l.name} <span style={{ color: "#9ca3af" }}>× {l.qty}{l.rem < l.qty ? " (" + l.rem + " left)" : ""}</span></span>
+                                            <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                                <button className="btn btn-ghost" style={{ width: 30, padding: 2 }} disabled={!l.rem} onClick={() => { setOverride(""); setSel({ ...sel, [l.i]: Math.max(0, (sel[l.i] || 0) - 1) }); }}>−</button>
+                                                <strong style={{ minWidth: 18, textAlign: "center" }}>{sel[l.i] || 0}</strong>
+                                                <button className="btn btn-ghost" style={{ width: 30, padding: 2 }} disabled={!l.rem} onClick={() => { setOverride(""); setSel({ ...sel, [l.i]: Math.min(l.rem, (sel[l.i] || 0) + 1) }); }}>+</button>
+                                            </span>
+                                        </div>))}
+                                    <div style={{ background: "#fef2f2", borderRadius: 10, padding: 10, margin: "10px 0", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                                        <span style={{ fontWeight: 700 }}>Refund amount</span>
+                                        <span><input type="number" min="0" step="0.01" value={override !== "" ? override : (computed || "")} onChange={e => setOverride(e.target.value)} placeholder="0.00" style={{ width: 110, padding: 6, border: "1.5px solid #fecaca", borderRadius: 8, textAlign: "right", fontWeight: 800 }} /></span>
+                                    </div>
+                                    {override !== "" && <div style={{ fontSize: 11.5, color: "#6b7280", marginTop: -6, marginBottom: 8 }}>Typed amount (max {f(left)}). <a style={{ cursor: "pointer", color: "#2563eb" }} onClick={() => setOverride("")}>use the ticked items instead</a></div>}
+                                    <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                                        {["Cash", "Card"].map(m => <button key={m} className={"btn " + (method === m ? "btn-primary" : "btn-ghost")} style={{ flex: 1 }} onClick={() => setMethod(m)}>{m === "Cash" ? "💵 Cash back" : "💳 Back to card"}</button>)}
+                                    </div>
+                                    <select value={reason} onChange={e => setReason(e.target.value)} style={inp}>{REFUND_REASONS.map(r => <option key={r}>{r}</option>)}</select>
+                                    <input value={note} onChange={e => setNote(e.target.value)} placeholder={reason === "Other" ? "Write the reason" : "Note (optional)"} style={inp} />
+                                    <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 13, marginBottom: 10 }}><input type="checkbox" checked={restock} onChange={e => setRestock(e.target.checked)} style={{ marginTop: 3 }} /><span>Put the ingredients back in stock <span style={{ color: "#9ca3af" }}>(tick only if the food was not made or served — leave off if it was wasted)</span></span></label>
+                                    <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
+                                    {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{msg}</div>}
+                                    <button className="btn btn-primary" style={{ width: "100%", background: "#dc2626" }} disabled={busy || !pin} onClick={submit}>{busy ? "Saving…" : "Refund " + f(amount)}</button>
+                                </>)}
+                            </>)}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
+        // ── Manual discount on an unpaid bill (PIN, recorded, shows on the Z-Read) ──
+        function DiscountModal({ order, currency, staffName, onClose, onDone }) {
+            const api = getPosApi(), f = n => currency + " " + (Number(n) || 0).toFixed(2);
+            const oid = order.OrderID || order.orderId, total = parseFloat(order.Total || order.total || 0) || 0, tax = parseFloat(order.Tax || order.tax || 0) || 0;
+            const [kind, setKind] = useState("pct"); const [val, setVal] = useState(""); const [why, setWhy] = useState(""); const [pin, setPin] = useState(""); const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
+            const disc = Math.min(total, Math.round((kind === "pct" ? total * (parseFloat(val) || 0) / 100 : (parseFloat(val) || 0)) * 100) / 100);
+            const submit = async () => {
+                if (!(disc > 0)) return setMsg("Type the discount.");
+                if (kind === "pct" && parseFloat(val) > 100) return setMsg("A percentage can't be more than 100.");
+                if (!why.trim()) return setMsg("Say why the discount is given.");
+                setBusy(true); setMsg("");
+                try {
+                    const acc = await verifyAccess(pin, "discount");
+                    if (!acc.ok) { setMsg(acc.msg); setBusy(false); return; }
+                    const nt = Math.round((total - disc) * 100) / 100, ntax = total > 0 ? Math.round(tax * nt / total * 100) / 100 : 0, now = new Date();
+                    const note = ((order.Notes || order.notes) ? (order.Notes || order.notes) + " " : "") + "[DISCOUNT -" + disc.toFixed(2) + ": " + why.trim() + "]";
+                    await api.updateRow("Orders", 0, oid, { Total: nt, Tax: ntax, Notes: note });
+                    await api.appendRow("Adjustments", [api.uid("AD"), window.POS_FIN.ymd(now), now.toISOString(), "discount", oid, disc, (kind === "pct" ? val + "% — " : "") + why.trim(), staffName || "", acc.manager ? "Manager" : acc.who, ""]);
+                    window.POS_FIN.audit(withApprover(staffName, acc), "Discount", "Order " + oid + " −" + disc.toFixed(2) + " (" + why.trim() + ")");
+                    onDone && onDone(); onClose();
+                } catch (e) { setMsg("Could not save: " + e.message); }
+                setBusy(false);
+            };
+            const inp = { width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8, marginBottom: 8 };
+            return (
+                <div className="modal-overlay" onClick={onClose}><div className="modal-card" style={{ maxWidth: 440 }} onClick={e => e.stopPropagation()}>
+                    <div className="modal-header"><div className="modal-title">🏷️ Discount — order {oid}</div><button className="modal-close" onClick={onClose}>✕</button></div>
+                    <div className="modal-body">
+                        <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 8 }}>Bill total {f(total)}</div>
+                        <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>{[["pct", "% off"], ["amt", currency + " off"]].map(([k, l]) => <button key={k} className={"btn " + (kind === k ? "btn-primary" : "btn-ghost")} style={{ flex: 1 }} onClick={() => setKind(k)}>{l}</button>)}</div>
+                        <input type="number" min="0" value={val} onChange={e => setVal(e.target.value)} placeholder={kind === "pct" ? "Percent, e.g. 10" : "Amount"} style={inp} />
+                        <input value={why} onChange={e => setWhy(e.target.value)} placeholder="Why? (e.g. regular customer, complaint)" style={inp} />
+                        {disc > 0 && <div style={{ background: "#ecfdf5", borderRadius: 8, padding: 8, marginBottom: 8, fontSize: 14 }}>Discount <b>{f(disc)}</b> → customer pays <b>{f(total - disc)}</b></div>}
+                        <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
+                        {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{msg}</div>}
+                        <button className="btn btn-primary" style={{ width: "100%" }} disabled={busy || !pin} onClick={submit}>{busy ? "Saving…" : "Apply discount"}</button>
+                    </div>
+                </div></div>
+            );
+        }
+
+        const PETTY_CATS = ["Gas", "Cleaning supplies", "Transport", "Repairs", "Staff meal", "Stock / ingredients", "Other"];
+        // Stock & Waste (shared with the Kitchen Prep Display)
+        function StockPanel({ staffName, only }) {
+            const ref = useRef(null); const nameRef = useRef(staffName); nameRef.current = staffName;
+            useEffect(() => { if (ref.current && window.POS_STOCK) window.POS_STOCK.mount(ref.current, { who: () => nameRef.current, only }); }, []);
+            return <div ref={ref} style={{ padding: "4px 2px" }}></div>;
+        }
+        function ManagerPanel({ currency, staffName, tiles }) {
+            const api = getPosApi();
+            const f = n => currency + " " + (Number(n) || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+            const [unlockedAt, setUnlockedAt] = useState(0);
+            const [acc, setAcc] = useState(null);                  // who unlocked it + what they may do
+            const [pin, setPin] = useState("");
+            const [rows, setRows] = useState([]);
+            const [opening, setOpening] = useState("");
+            const [loaded, setLoaded] = useState(false);
+            const [mode, setMode] = useState("out");
+            const [amt, setAmt] = useState(""); const [cat, setCat] = useState(PETTY_CATS[0]); const [why, setWhy] = useState(""); const [who, setWho] = useState(staffName || "");
+            const [startFloat, setStartFloat] = useState("");
+            const [msg, setMsg] = useState(""); const [busy, setBusy] = useState(false);
+            const [sync, setSync] = useState({ pending: false, waitingZ: 0, error: "" });
+            const [rfId, setRfId] = useState(""); const [rfOrder, setRfOrder] = useState(null);
+            const findOrder = async () => {
+                const q = rfId.trim().toLowerCase(); if (!q) return;
+                try {
+                    const o = (await api.getRows("Orders")).find(x => String(x.OrderID || "").toLowerCase() === q || String(x.OrderID || "").toLowerCase().endsWith(q));
+                    if (!o) { setMsg("No order found with that number."); return; }
+                    if (!["closed", "paid", "settled", "completed"].includes(String(o.Status || "").toLowerCase()) && !/PAID/i.test(String(o.Notes || ""))) { setMsg("That order has not been paid, so it can't be refunded."); return; }
+                    setMsg(""); setRfOrder(o);
+                } catch (e) { setMsg("Could not look up orders: " + e.message); }
+            };
+            const unlocked = unlockedAt && Date.now() - unlockedAt < 10 * 60 * 1000;
+
+            const load = async () => {
+                try {
+                    const [r, s] = await Promise.all([api.getRows("PettyCash"), api.Settings.get()]);
+                    setRows(r); setOpening(((s && s.data) || {}).float_opening || "");
+                } catch (e) { setMsg("Could not load petty cash: " + e.message); }
+                setLoaded(true);
+                try { setSync(await api.financeStatus()); } catch (e) {}
+            };
+            useEffect(() => { load(); const iv = setInterval(load, 10000); return () => clearInterval(iv); }, []);
+
+            const unlock = async () => {
+                setBusy(true); setMsg("");
+                try {
+                    const a = await verifyAccess(pin, null);
+                    if (!a.ok) setMsg(a.msg);
+                    else if (!Object.values(a.perms).some(Boolean)) setMsg("Your PIN doesn't allow anything here. Ask the manager.");
+                    else { setAcc(a); setUnlockedAt(Date.now()); setPin(""); }
+                } catch (e) { setMsg("Could not check the PIN: " + e.message); }
+                setBusy(false);
+            };
+            const today = window.POS_FIN.today();
+            const floatNow = window.POS_FIN.floatNow(rows, opening);
+            const todays = rows.filter(r => r.Date === today).sort((a, b) => String(b.Time).localeCompare(String(a.Time)));
+            const hasOpening = String(opening) !== "";
+
+            const saveStart = async () => {
+                const n = parseFloat(startFloat);
+                if (!(n >= 0)) { setMsg("Type the cash currently in the petty float (0 is fine)."); return; }
+                setBusy(true);
+                try { await api.Settings.update({ float_opening: String(n) }); setStartFloat(""); await load(); setMsg("Starting float saved."); } catch (e) { setMsg(e.message); }
+                setBusy(false);
+            };
+            const record = async () => {
+                const n = parseFloat(amt);
+                if (!(n > 0)) { setMsg("Type an amount."); return; }
+                if (mode === "out" && !why.trim()) { setMsg("Say what the money was for."); return; }
+                if (mode === "out" && n > floatNow && !confirm(`This is more than the float holds (${f(floatNow)}). The float will go negative — continue?`)) return;
+                setBusy(true); setMsg("");
+                try {
+                    const now = new Date();
+                    const stock = mode === "out" && cat === "Stock / ingredients" ? "pending" : "";
+                    await api.appendRow("PettyCash", [api.uid("PC"), window.POS_FIN.ymd(now), now.toISOString(), mode, mode === "in" ? "Float top-up" : cat, n,
+                        why.trim(), mode === "out" ? (who.trim() || staffName || "") : "", withApprover(staffName, acc), "", "", "", "", stock, ""]);
+                    window.POS_FIN.audit(withApprover(staffName, acc), mode === "in" ? "Float top-up" : "Petty cash pay-out", f(n) + (mode === "out" ? " " + cat + " — " + why.trim() : ""));
+                    setAmt(""); setWhy(""); await load();
+                    setMsg(mode === "in" ? "✅ Added to the float." : "✅ Paid out and recorded.");
+                } catch (e) { setMsg("Could not save: " + e.message); }
+                setBusy(false);
+            };
+
+            if (!unlocked) return (
+                <div style={{ padding: "20px 10px", textAlign: "center" }}>
+                    <div style={{ fontSize: 34 }}>👔</div>
+                    <div style={{ fontWeight: 800, margin: "6px 0" }}>Manager area</div>
+                    <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 10 }}>Enter your manager / till-access PIN.</div>
+                    <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && unlock()} placeholder="PIN" style={{ width: "70%", padding: 10, border: "1.5px solid #e5e7eb", borderRadius: 8, textAlign: "center" }} />
+                    <div><button className="btn btn-primary" style={{ width: "70%", marginTop: 10 }} disabled={busy || !pin} onClick={unlock}>Unlock</button></div>
+                    {msg && <div style={{ fontSize: 13, color: "#b91c1c", marginTop: 8 }}>{msg}</div>}
+                </div>);
+
+            const inp = { width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8, marginBottom: 8 };
+            return (
+                <div style={{ padding: "4px 2px" }}>
+                    {tiles}
+                    {acc && acc.perms.petty && (<>
+                    <div style={{ background: floatNow < 0 ? "#fef2f2" : "#fffbeb", border: "1px solid " + (floatNow < 0 ? "#fecaca" : "#fde68a"), borderRadius: 12, padding: 12, marginBottom: 10 }}>
+                        <div style={{ fontSize: 12, color: "#6b7280" }}>Petty cash float now</div>
+                        <div style={{ fontSize: 26, fontWeight: 800, color: floatNow < 0 ? "#b91c1c" : "#111827" }}>{f(floatNow)}</div>
+                        <div style={{ fontSize: 11.5, color: "#6b7280" }}>{sync.error ? "⚠️ " + sync.error : sync.pending ? "⏳ Saving to your records…" : "✓ Backed up"}{sync.waitingZ > 0 ? " · " + sync.waitingZ + " Z-Read file waiting to upload" : ""}</div>
+                    </div>
+                    {loaded && !hasOpening && (
+                        <div style={{ background: "#eff6ff", border: "1px solid #bfdbfe", borderRadius: 10, padding: 10, marginBottom: 10 }}>
+                            <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>First time: how much cash is in the petty float right now?</div>
+                            <div style={{ display: "flex", gap: 6 }}><input type="number" min="0" value={startFloat} onChange={e => setStartFloat(e.target.value)} placeholder="0" style={{ ...inp, marginBottom: 0 }} /><button className="btn btn-primary" style={{ width: "auto", padding: "6px 14px" }} onClick={saveStart} disabled={busy}>Save</button></div>
+                            <div style={{ fontSize: 11.5, color: "#6b7280", marginTop: 4 }}>You only type this once. After that the float carries over from day to day by itself.</div>
+                        </div>)}
+                    <div style={{ display: "flex", gap: 6, marginBottom: 8 }}>
+                        <button className={"btn " + (mode === "out" ? "btn-primary" : "btn-ghost")} style={{ flex: 1 }} onClick={() => setMode("out")}>➖ Pay out</button>
+                        <button className={"btn " + (mode === "in" ? "btn-primary" : "btn-ghost")} style={{ flex: 1 }} onClick={() => setMode("in")}>➕ Cash in</button>
+                    </div>
+                    <input type="number" min="0" value={amt} onChange={e => setAmt(e.target.value)} placeholder={"Amount (" + currency + ")"} style={inp} />
+                    {mode === "out" && <select value={cat} onChange={e => setCat(e.target.value)} style={inp}>{PETTY_CATS.map(c => <option key={c}>{c}</option>)}</select>}
+                    <input value={why} onChange={e => setWhy(e.target.value)} placeholder={mode === "out" ? "What was it for? (e.g. 5 kg onions)" : "Note (optional)"} style={inp} />
+                    {mode === "out" && <input value={who} onChange={e => setWho(e.target.value)} placeholder="Who took the money?" style={inp} />}
+                    {mode === "in" && <div style={{ fontSize: 11.5, color: "#6b7280", marginBottom: 8 }}>Cash added here is taken out of today's sales cash, so the Z-Read still balances.</div>}
+                    <button className="btn btn-primary" style={{ width: "100%" }} disabled={busy} onClick={record}>{busy ? "Saving…" : mode === "out" ? "Record pay-out" : "Add to float"}</button>
+                    {msg && <div style={{ fontSize: 13, fontWeight: 700, marginTop: 8, color: msg.startsWith("✅") || msg.endsWith("saved.") ? "#15803d" : "#b91c1c" }}>{msg}</div>}
+                    <div style={{ fontWeight: 800, fontSize: 12, color: "#6b7280", textTransform: "uppercase", margin: "14px 0 4px" }}>Today</div>
+                    {todays.length === 0 ? <div style={{ color: "#9ca3af", fontSize: 13 }}>Nothing yet today.</div> : todays.map(e => (
+                        <div key={e.EntryID} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, padding: "4px 0", borderBottom: "1px solid #f3f4f6" }}>
+                            <span>{new Date(e.Time).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })} · {e.Type === "in" ? "Cash in" : e.Category}{e.Reason ? " — " + e.Reason : ""}{e.TakenBy ? " (" + e.TakenBy + ")" : ""}{String(e.Edited) === "1" ? " · edited" : ""}</span>
+                            <strong style={{ color: e.Type === "in" ? "#15803d" : "#b91c1c" }}>{e.Type === "in" ? "+" : "−"}{(parseFloat(e.Amount) || 0).toFixed(2)}</strong>
+                        </div>))}
+                    </>)}
+                    {acc && acc.perms.refund && (<>
+                    <div style={{ fontWeight: 800, fontSize: 12, color: "#6b7280", textTransform: "uppercase", margin: "14px 0 4px" }}>Refund an order</div>
+                    <div style={{ display: "flex", gap: 6 }}><input value={rfId} onChange={e => setRfId(e.target.value)} onKeyDown={e => e.key === "Enter" && findOrder()} placeholder="Order number" style={{ ...inp, marginBottom: 0 }} /><button className="btn btn-primary" style={{ width: "auto", padding: "6px 14px" }} onClick={findOrder}>Find</button></div>
+                    <div style={{ fontSize: 11.5, color: "#6b7280", marginTop: 4 }}>For today's orders you can also use the 📋 history list and press ↩️ Refund.</div>
+                    {rfOrder && <RefundModal order={rfOrder} currency={currency} staffName={staffName} onClose={() => setRfOrder(null)} onDone={load} />}
+                    </>)}
+                    <button className="btn btn-ghost" style={{ width: "100%", marginTop: 12 }} onClick={() => setUnlockedAt(0)}>🔒 Lock{acc && !acc.manager ? " (" + acc.who + ")" : ""}</button>
+                </div>
+            );
+        }
+
         function ZReadModal({ orders, currency, staffName, shopName, onClose }) {
             const [last, setLast] = useState(undefined);        // undefined = still loading, null = never closed
             const [past, setPast] = useState([]);
             const [tab, setTab] = useState("current");
-            const [float, setFloat] = useState("");
+            const [refs, setRefs] = useState([]);
+            const [adjs, setAdjs] = useState([]);              // refunds given at the till
+            const [pc, setPc] = useState([]);                  // petty-cash entries
+            const [openingSet, setOpeningSet] = useState("");   // typed starting float (set once)
             const [counted, setCounted] = useState("");
             const [busy, setBusy] = useState(false);
             const [msg, setMsg] = useState("");
+            const [share, setShare] = useState(null);
             const f = n => currency + " " + (Number(n) || 0).toFixed(2);
 
             const loadState = async () => {
@@ -703,6 +1117,10 @@
                     const d = (r && r.data) || {};
                     let l = null; try { l = d.z_last ? JSON.parse(d.z_last) : null; } catch (e) {}
                     setLast(l);
+                    setOpeningSet(d.float_opening || "");
+                    try { setPc(await getPosApi().getRows("PettyCash")); } catch (e) { setPc([]); }
+                    try { setRefs(await getPosApi().getRows("Refunds")); } catch (e) { setRefs([]); }
+                    try { setAdjs(await getPosApi().getRows("Adjustments")); } catch (e) { setAdjs([]); }
                     setPast(Object.keys(d).filter(k => /^zread_\d+$/.test(k)).map(k => { try { return JSON.parse(d[k]); } catch (e) { return null; } })
                         .filter(Boolean).sort((a, b) => b.n - a.n).slice(0, 20));
                 } catch (e) { setLast(null); }
@@ -712,42 +1130,61 @@
             if (last === undefined) return (
                 <div className="modal-overlay"><div className="modal-card"><div className="modal-body" style={{ padding: 40, textAlign: "center" }}>Loading…</div></div></div>);
 
-            const rep = buildZReport(orders, last);
+            const rep = buildZReport(orders, last, refs, adjs);
             const cashSales = (rep.methods.Cash || { total: 0 }).total;
-            const fl = parseFloat(float) || 0;
             const driverPay = rep.driverPay || 0;
-            const expected = fl + cashSales - driverPay;
+            // petty float: a running balance carried from day to day (see Manager tab). Cash added to it comes out of the day's sales cash.
+            const fl = window.POS_FIN.floatSince(pc, openingSet, rep.from);
+            const corr = window.POS_FIN.corrections(pc, last && last.time);
+            const slimE = e => ({ amount: parseFloat(e.Amount) || 0, what: e.Reason || e.Category || "", who: e.TakenBy || "", note: e.Reason || "" });
+            const floatInfo = { open: fl.open, close: fl.close, added: fl.added.map(slimE), paid: fl.paid.map(slimE) };
+            const expected = cashSales - rep.refundCash - fl.addedTotal - driverPay;
             const hasCount = counted !== "";
             const variance = (parseFloat(counted) || 0) - expected;
-            const meta = () => ({ float: fl, cashSales, driverPay, expected, counted: hasCount ? (parseFloat(counted) || 0) : "", variance });
+            const meta = () => ({ float: fl.open, floatInfo, corrections: corr, addedToFloat: fl.addedTotal, refundCash: rep.refundCash, cashSales, driverPay, expected, counted: hasCount ? (parseFloat(counted) || 0) : "", variance });
 
+            const sendShare = async (kind) => {
+                const v = (kind === "wa" ? share.wa : share.em).trim(); if (!v) { setMsg("Type the owner's " + (kind === "wa" ? "WhatsApp number" : "email") + " first."); return; }
+                try { await getPosApi().Settings.update(kind === "wa" ? { owner_whatsapp: v } : { owner_email: v }); } catch (e) {}
+                const body = (shopName || "") + " — Daily summary (Z-Read #" + share.n + ")\n\n" + share.txt;
+                if (kind === "wa") window.open("https://wa.me/" + v.replace(/[^\d]/g, "") + "?text=" + encodeURIComponent(body), "_blank");
+                else window.location.href = "mailto:" + v + "?subject=" + encodeURIComponent("Daily summary — Z-Read #" + share.n) + "&body=" + encodeURIComponent(body);
+            };
             const closeDay = async () => {
                 if (rep.count === 0 && !confirm("There are no paid orders in this period. Close the day anyway?")) return;
                 if (rep.awaiting.length && !confirm(`${rep.awaiting.length} delivered order(s) are still waiting for the driver's cash. They will move to the next report once received. Close the day anyway?`)) return;
-                const pin = prompt("Manager PIN to close the day (Z-Read):");
+                const pin = prompt("PIN to close the day (Z-Read) — manager or till-access PIN:");
                 if (pin === null) return;
                 setBusy(true); setMsg("");
                 try {
                     const api = getPosApi();
-                    const v = await api.Settings.verifyPin(pin.trim());
-                    if (!(v && v.data && v.data.verified)) { setMsg("Wrong PIN — day not closed."); setBusy(false); return; }
+                    const acc = await verifyAccess(pin, "zread");
+                    if (!acc.ok) { setMsg(acc.msg + " Day not closed."); setBusy(false); return; }
                     const n = (last ? last.n : 0) + 1;
                     const now = new Date();
                     const openTimes = rep.open.concat(rep.awaiting).map(o => Date.parse(o.time)).filter(t => !isNaN(t));
                     const newCursorMs = openTimes.length ? Math.min(now.getTime(), ...openTimes) : now.getTime();
                     const ids = rep.saleIds.filter(s => s.t >= newCursorMs).map(s => s.id);   // only sales that overlap the next period
-                    const snap = { n, isZ: true, time: now.toISOString(), by: staffName, from: rep.from, to: now.toISOString(),
+                    const snap = { n, isZ: true, time: now.toISOString(), by: withApprover(staffName, acc), from: rep.from, to: now.toISOString(),
                         gross: rep.gross, tax: rep.tax, net: rep.net, count: rep.count, avg: rep.avg, methods: rep.methods, channels: rep.channels,
-                        top: rep.top, voidCount: rep.voidCount, voidValue: rep.voidValue, open: rep.open.slice(0, 20), awaiting: rep.awaiting.slice(0, 30), driverPay: rep.driverPay, peakHour: rep.peakHour,
+                        top: rep.top, discounts: rep.discounts, discountTotal: rep.discountTotal, voids: rep.voids, refunds: rep.refunds, refundTotal: rep.refundTotal, voidCount: rep.voidCount, voidValue: rep.voidValue, open: rep.open.slice(0, 20), awaiting: rep.awaiting.slice(0, 30), driverPay: rep.driverPay, peakHour: rep.peakHour,
                         cash: meta() };
                     await api.Settings.update({ ["zread_" + n]: JSON.stringify(snap), z_last: JSON.stringify({ n, cursor: new Date(newCursorMs).toISOString(), ids, time: now.toISOString() }) });
                     try {
                         const d = now.toISOString().slice(0, 10);
-                        await api.appendRow("Analytics", [d, rep.gross.toFixed(2), rep.count, rep.avg.toFixed(2), (rep.top[0] || {}).name || "", rep.peakHour]);
+                        await api.appendRow("Analytics", [d, (rep.gross - rep.refundTotal).toFixed(2), rep.count, rep.avg.toFixed(2), (rep.top[0] || {}).name || "", rep.peakHour]);
                     } catch (e) { console.warn("Analytics row skipped:", e); }
-                    printZReport(snap, { ...snap.cash, isZ: true, n, time: snap.time, by: staffName }, currency, shopName);
-                    setMsg("✅ Day closed — Z-Read #" + n + " saved.");
-                    setFloat(""); setCounted("");
+                    const zMeta = { ...snap.cash, isZ: true, n, time: snap.time, by: snap.by };
+                    window.POS_FIN.audit(snap.by, "Z-Read closed", "Z#" + n + " sales " + rep.gross.toFixed(2) + ", refunds " + rep.refundTotal.toFixed(2));
+                    printZReport(snap, zMeta, currency, shopName);
+                    let saved = "";
+                    try {
+                        const up = await api.uploadZRead(zFileName(now), zReadText(snap, zMeta, currency, shopName));
+                        saved = up && up.saved ? " Saved to Drive ✓" : " Z-Read file is waiting to upload (it will go up automatically).";
+                    } catch (e) { saved = " Z-Read file is waiting to upload."; }
+                    setMsg("✅ Day closed — Z-Read #" + n + " saved." + saved);
+                    try { const st = (api.getSettings && api.getSettings()) || {}; const txt = zReadText(snap, zMeta, currency, shopName); setShare({ txt, wa: st.owner_whatsapp || "", em: st.owner_email || "", n }); } catch (e) {}
+                    setCounted("");
                     await loadState();
                 } catch (e) { setMsg("Could not close the day: " + e.message); }
                 setBusy(false);
@@ -789,6 +1226,8 @@
                                         <div style={{ background: "#f0fdf4", borderRadius: 10, padding: 12 }}><div style={{ fontSize: 12, color: "#6b7280" }}>Gross sales</div><div style={{ fontSize: 22, fontWeight: 800 }}>{f(rep.gross)}</div></div>
                                         <div style={{ background: "#eff6ff", borderRadius: 10, padding: 12 }}><div style={{ fontSize: 12, color: "#6b7280" }}>Orders paid</div><div style={{ fontSize: 22, fontWeight: 800 }}>{rep.count}</div></div>
                                     </div>
+                                    {(rep.discountTotal > 0 || rep.voids.length > 0) && <div style={{ fontSize: 12.5, color: "#92400e", padding: "2px 0" }}>🏷️ Discounts given {f(rep.discountTotal)} ({rep.discounts.length}) · voided orders {rep.voids.length} — already taken off the sales above</div>}
+                                    {rep.refundTotal > 0 && <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "2px 0", color: "#b91c1c" }}><span>Refunds ({rep.refunds.length})</span><strong>− {f(rep.refundTotal)}</strong></div>}
                                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "2px 0" }}><span>Tax</span><strong>{f(rep.tax)}</strong></div>
                                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "2px 0" }}><span>Net sales</span><strong>{f(rep.net)}</strong></div>
                                     <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, padding: "2px 0 14px" }}><span>Average order</span><strong>{f(rep.avg)}</strong></div>
@@ -796,12 +1235,18 @@
                                     <Table title="Sales by type" data={rep.channels} />
                                     <div style={{ marginBottom: 14 }}>
                                         <div style={{ fontWeight: 800, fontSize: 12, color: "#6b7280", textTransform: "uppercase", marginBottom: 4 }}>Cash drawer</div>
-                                        <div style={{ display: "flex", gap: 10 }}>
-                                            <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>Opening float</label><input type="number" min="0" value={float} onChange={e => setFloat(e.target.value)} placeholder="0" style={{ width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8 }} /></div>
-                                            <div style={{ flex: 1 }}><label style={{ fontSize: 12 }}>Cash counted now</label><input type="number" min="0" value={counted} onChange={e => setCounted(e.target.value)} placeholder="count the drawer" style={{ width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8 }} /></div>
-                                        </div>
-                                        <div style={{ fontSize: 13, marginTop: 6 }}>Cash sales {f(cashSales)}{driverPay > 0 && <span> − driver pay kept {f(driverPay)}</span>} · Expected in drawer <strong>{f(expected)}</strong>
-                                            {hasCount && <span style={{ marginLeft: 8, fontWeight: 800, color: Math.abs(variance) < 0.005 ? "#15803d" : "#b91c1c" }}>{Math.abs(variance) < 0.005 ? "✓ balanced" : (variance > 0 ? "over " : "short ") + f(Math.abs(variance))}</span>}</div>
+                                        <div style={{ fontSize: 13 }}>Cash sales {f(cashSales)}{rep.refundCash > 0 && <span> − cash refunds {f(rep.refundCash)}</span>}{fl.addedTotal > 0 && <span> − moved to petty float {f(fl.addedTotal)}</span>}{driverPay > 0 && <span> − driver pay kept {f(driverPay)}</span>} · Expected sales cash <strong>{f(expected)}</strong></div>
+                                        <div style={{ marginTop: 8 }}><label style={{ fontSize: 12 }}>Sales cash counted now</label><input type="number" min="0" value={counted} onChange={e => setCounted(e.target.value)} placeholder="count the sales cash (not the petty float)" style={{ width: "100%", padding: 8, border: "1.5px solid #e5e7eb", borderRadius: 8 }} /></div>
+                                        {hasCount && <div style={{ fontSize: 13, marginTop: 6, fontWeight: 800, color: Math.abs(variance) < 0.005 ? "#15803d" : "#b91c1c" }}>{Math.abs(variance) < 0.005 ? "✓ balanced" : (variance > 0 ? "over " : "short ") + f(Math.abs(variance))}</div>}
+                                    </div>
+                                    <div style={{ marginBottom: 14, background: "#fffbeb", border: "1px solid #fde68a", borderRadius: 10, padding: 10 }}>
+                                        <div style={{ fontWeight: 800, fontSize: 12, color: "#92400e", textTransform: "uppercase", marginBottom: 4 }}>Petty cash float</div>
+                                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 13 }}><span>Opening float</span><strong>{f(fl.open)}</strong></div>
+                                        {floatInfo.added.map((e, i) => <div key={"a" + i} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#15803d" }}><span>+ Added{e.note ? " (" + e.note + ")" : ""}</span><span>{f(e.amount)}</span></div>)}
+                                        {floatInfo.paid.map((e, i) => <div key={"p" + i} style={{ display: "flex", justifyContent: "space-between", fontSize: 13, color: "#b91c1c" }}><span>− {e.what}{e.who ? " (" + e.who + ")" : ""}</span><span>{f(e.amount)}</span></div>)}
+                                        <div style={{ display: "flex", justifyContent: "space-between", fontSize: 14, borderTop: "1px solid #fde68a", marginTop: 4, paddingTop: 4 }}><span>Float left — tomorrow opens with</span><strong>{f(fl.close)}</strong></div>
+                                        {fl.close < 0 && <div style={{ fontSize: 12, color: "#b91c1c", marginTop: 4 }}>⚠️ More was paid out than the float held. Add cash to the float in the Manager tab.</div>}
+                                        {corr.length > 0 && <div style={{ marginTop: 6, fontSize: 12, color: "#92400e" }}><strong>Corrections to the last Z-Read:</strong>{corr.map(c => <div key={c.id}>{c.what}: {f(c.was)} → {f(c.now)}</div>)}</div>}
                                     </div>
                                     {rep.top.length > 0 && (
                                         <div style={{ marginBottom: 14 }}>
@@ -818,6 +1263,11 @@
                                             ⚠️ {rep.open.length} order{rep.open.length > 1 ? "s are" : " is"} still open / unpaid ({f(rep.open.reduce((s, o) => s + o.total, 0))}). {rep.open.length > 1 ? "They aren't" : "It isn't"} in this report and will appear in the next one once paid.
                                         </div>)}
                                     {msg && <div style={{ fontSize: 13, fontWeight: 700, color: msg.startsWith("✅") ? "#15803d" : "#b91c1c", marginBottom: 8 }}>{msg}</div>}
+                                    {share && <div style={{ background: "#f0f9ff", borderRadius: 10, padding: 12, marginBottom: 10 }}>
+                                        <div style={{ fontWeight: 800, fontSize: 13, marginBottom: 6 }}>📤 Send today's summary to the owner</div>
+                                        <div style={{ display: "flex", gap: 6, marginBottom: 6 }}><input placeholder="WhatsApp number e.g. 94771234567" value={share.wa} onChange={e => setShare({ ...share, wa: e.target.value })} style={{ flex: 1, padding: 7, border: "1.5px solid #ddd", borderRadius: 8 }} /><button className="btn btn-primary" style={{ width: "auto", padding: "6px 12px" }} onClick={() => sendShare("wa")}>WhatsApp</button></div>
+                                        <div style={{ display: "flex", gap: 6 }}><input placeholder="Owner email" value={share.em} onChange={e => setShare({ ...share, em: e.target.value })} style={{ flex: 1, padding: 7, border: "1.5px solid #ddd", borderRadius: 8 }} /><button className="btn btn-ghost" style={{ width: "auto", padding: "6px 12px" }} onClick={() => sendShare("em")}>Email</button></div>
+                                        <div style={{ fontSize: 11, color: "#6b7280", marginTop: 6 }}>Opens WhatsApp / your email app with the summary ready — tap send. The number is remembered.</div></div>}
                                     <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                                         <button className="btn btn-ghost" onClick={() => printZReport(rep, { ...meta(), isZ: false }, currency, shopName)}>🖨️ Print X-Read</button>
                                         <button className="btn btn-primary" disabled={busy} onClick={closeDay}>{busy ? "Closing…" : "✅ Close Day & Print Z-Read"}</button>
@@ -977,6 +1427,8 @@
             const [member, setMember]                       = useState(null);   // loyalty member for the current sale
             const [completedPaymentModal, setCompletedPaymentModal] = useState(null);
             const [showHistoryModal, setShowHistoryModal]   = useState(false);
+            const [refundOrder, setRefundOrder]                 = useState(null);
+            const [discountOrder, setDiscountOrder]             = useState(null);
             const [posShopName, setPosShopName] = useState(POS_SHOP.display());
             useEffect(() => {
                 const h = () => setPosShopName(POS_SHOP.display());
@@ -1628,8 +2080,19 @@
             const forceOrderStatus = async (o, status) => {
                 const label = status === 'cancelled' ? 'CANCEL' : 'mark as COMPLETED';
                 if (!window.confirm(`${label} order #${o.OrderID || o.orderId}?`)) return;
+                let acc = null, why = "";
+                if (status === 'cancelled') {                       // voiding a sale needs approval and a reason
+                    const pin = window.prompt("PIN to void this order (manager or till-access PIN):"); if (pin === null) return;
+                    acc = await verifyAccess(pin, "void"); if (!acc.ok) { showNotification(acc.msg, "error"); return; }
+                    why = (window.prompt("Reason for voiding?") || "").trim(); if (!why) { showNotification("A reason is needed to void an order.", "error"); return; }
+                }
                 try {
                     await getPosApi().Orders.update({ orderId: o.OrderID || o.orderId, status });
+                    if (status === 'cancelled') {
+                        const api2 = getPosApi(), now = new Date();
+                        try { await api2.appendRow("Adjustments", [api2.uid("AD"), window.POS_FIN.ymd(now), now.toISOString(), "void", o.OrderID || o.orderId, parseFloat(o.Total || o.total || 0) || 0, why, currentServer || "", acc.manager ? "Manager" : acc.who, ""]); } catch (e) {}
+                        window.POS_FIN.audit(withApprover(currentServer, acc), "Void order", (o.OrderID || o.orderId) + " (" + why + ")");
+                    }
                     showNotification(status === 'cancelled' ? 'Order cancelled' : 'Order marked completed');
                     setSelectedTakeawayOrder(null);
                     loadData();
@@ -1645,7 +2108,13 @@
                 const st = (o.Status || o.status || "").toLowerCase();
                 return isOnlineOrder(o) && !isAwaitingDriverCash(o) && !["closed", "cancelled", "void"].includes(st);
             });
-            const newOnlineCount = activeOnlineOrders.filter(o => (o.Status || "").toLowerCase() === "new").length;
+            const newOnlineList = activeOnlineOrders.filter(o => (o.Status || "").toLowerCase() === "new");
+            const newOnlineCount = newOnlineList.length;
+            const prevNewRef = useRef(0);
+            useEffect(() => {          // short beep when a NEW order arrives
+                if (newOnlineCount > prevNewRef.current) { try { const C = window.AudioContext || window.webkitAudioContext, c = new C(), o = c.createOscillator(), g = c.createGain(); o.connect(g); g.connect(c.destination); o.frequency.value = 880; g.gain.value = 0.15; o.start(); setTimeout(() => { o.stop(); c.close(); }, 350); } catch (e) {} }
+                prevNewRef.current = newOnlineCount;
+            }, [newOnlineCount]);
             const listOrders = leftSidebarTab === 'online' ? activeOnlineOrders : activeTakeawayOrders;
 
             // Ping when a brand-new online order arrives
@@ -1743,7 +2212,20 @@
 
             // ── MAIN TERMINAL VIEW ──
             return (
-                <div className="app-container">
+                <div className="app-container" style={{ '--bar': newOnlineCount > 0 ? '58px' : '0px' }}>
+                    {newOnlineCount > 0 && (
+                        <div className="new-order-bar">
+                            <span className="nob-title">🔔 {newOnlineCount} new online order{newOnlineCount > 1 ? 's' : ''}</span>
+                            <div className="nob-list">
+                                {newOnlineList.slice(0, 6).map(o => (
+                                    <button key={o.OrderID || o.orderId} className="nob-chip" onClick={() => { setActiveAppMode('till'); setLeftSidebarTab('online'); handleTakeawaySelect(o); }}>
+                                        #{o.OrderID || o.orderId} · {o.CustomerName || 'Customer'} · {currency} {(parseFloat(o.Total) || 0).toFixed(0)}
+                                    </button>
+                                ))}
+                                {newOnlineList.length > 6 && <span style={{ alignSelf: 'center' }}>+{newOnlineList.length - 6} more</span>}
+                            </div>
+                        </div>
+                    )}
                     <div className="header">
                         <h1>🍽️ {posShopName}</h1>
                         
@@ -1761,22 +2243,13 @@
                             >
                                 💳 Till & Reception
                             </button>
+                            {[['manager', '👔 Manager'], ['stock', '📋 Stock count'], ['waste', '🗑️ Waste']].map(([k, l]) => (
+                                <button key={k} className={`mode-tab ${activeAppMode === k ? 'active' : ''}`}
+                                    onClick={() => { setActiveAppMode(k); setOrderItems([]); setSelectedTable(null); setSelectedTakeawayOrder(null); }}>{l}</button>
+                            ))}
                         </div>
 
                         <div className="header-info">
-                            <button className="btn btn-ghost" disabled={deliveryBusy} title="Let online customers request delivery" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: deliveryOn ? 'rgba(39,174,96,0.85)' : 'rgba(192,57,43,0.85)', border: '1px solid rgba(255,255,255,0.35)', fontWeight: 700 }} onClick={toggleDelivery}>
-                                🛵 Delivery: {deliveryOn ? 'ON' : 'OFF'}
-                            </button>
-                            {activeAppMode === 'till' && (
-                                <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: liveOrders.some(isAwaitingDriverCash) ? 'rgba(124,58,237,0.95)' : 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.35)', fontWeight: 700 }} onClick={() => { setLeftSidebarTab('drivercash'); setSelectedTable(null); setSelectedTakeawayOrder(null); }}>
-                                    💵 Driver cash{liveOrders.filter(isAwaitingDriverCash).length ? ` (${liveOrders.filter(isAwaitingDriverCash).length})` : ''}
-                                </button>
-                            )}
-                            {activeAppMode === 'till' && (
-                                <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: 'rgba(243,156,18,0.9)', border: '1px solid rgba(255,255,255,0.35)', fontWeight: 700 }} onClick={() => setShowZRead(true)}>
-                                    🧾 Z-Read
-                                </button>
-                            )}
                             <button className="btn btn-ghost" style={{ padding: '6px 12px', fontSize: '11px', color: 'white', background: 'rgba(255,255,255,0.15)', border: '1px solid rgba(255,255,255,0.25)' }} onClick={() => setShowHistoryModal(true)}>
                                 📋 History
                             </button>
@@ -1787,21 +2260,35 @@
                         </div>
                     </div>
 
-                    <div className="main-layout">
+                    {['manager', 'stock', 'waste'].includes(activeAppMode) && (
+                        <div style={{ padding: '14px 18px', height: 'calc(100vh - 96px - var(--bar, 0px))', overflowY: 'auto' }}>
+                            <div className="panel" style={{ maxWidth: 820, margin: '0 auto', minHeight: '60%' }}>
+                                <h2><span>{activeAppMode === 'manager' ? '👔 Manager' : activeAppMode === 'stock' ? '📋 End-of-day stock count' : '🗑️ Waste log'}</span></h2>
+                                {activeAppMode === 'manager' && <ManagerPanel currency={currency} staffName={currentServer} tiles={<div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit,minmax(180px,1fr))', gap: 10, marginBottom: 16 }}>
+                                        <button className="mgr-tile" disabled={deliveryBusy} onClick={toggleDelivery} style={{ background: deliveryOn ? '#16a34a' : '#c0392b', color: '#fff' }}>🛵 Delivery: {deliveryOn ? 'ON' : 'OFF'}<small>tap to switch</small></button>
+                                        <button className="mgr-tile" onClick={() => { setActiveAppMode('till'); setLeftSidebarTab('drivercash'); setSelectedTable(null); setSelectedTakeawayOrder(null); }} style={{ background: liveOrders.some(isAwaitingDriverCash) ? '#7c3aed' : '#eef2ff', color: liveOrders.some(isAwaitingDriverCash) ? '#fff' : '#3730a3' }}>💵 Driver cash{liveOrders.filter(isAwaitingDriverCash).length ? ` (${liveOrders.filter(isAwaitingDriverCash).length})` : ''}<small>receive driver money</small></button>
+                                        <button className="mgr-tile" onClick={() => setShowZRead(true)} style={{ background: '#f39c12', color: '#000' }}>🧾 Z-Read<small>close the day</small></button>
+                                    </div>} />}
+                                {activeAppMode === 'stock' && <StockPanel key="count" only="count" staffName={currentServer} />}
+                                {activeAppMode === 'waste' && <StockPanel key="waste" only="waste" staffName={currentServer} />}
+                            </div>
+                        </div>
+                    )}
+                    <div className="main-layout" style={['manager', 'stock', 'waste'].includes(activeAppMode) ? { display: 'none' } : undefined}>
                         {/* ── COLUMN 1: LEFT SIDEBAR (2-COLUMN TABLE GRID / TAKEAWAYS) ── */}
                         <div className="panel">
                             <h2>
                                 <span>{leftSidebarTab === 'tables' ? '🪑 Floor Tables' : leftSidebarTab === 'online' ? '🌐 Online Orders' : leftSidebarTab === 'drivercash' ? '💵 Driver cash' : '🥡 Takeaways'}</span>
-                                {activeAppMode === 'till' && (
-                                    <button 
-                                        className={`btn ${(!selectedTable && !selectedTakeawayOrder) ? 'btn-primary' : 'btn-ghost'}`} 
-                                        style={{ width: 'auto', padding: '4px 10px', fontSize: '11px' }}
-                                        onClick={() => { setSelectedTable(null); setSelectedTakeawayOrder(null); setOrderItems([]); }}
-                                    >
-                                        + New Sale
-                                    </button>
-                                )}
                             </h2>
+                            {activeAppMode === 'till' && (
+                                <button
+                                    className="new-sale-btn"
+                                    style={{ background: (!selectedTable && !selectedTakeawayOrder) ? '#4f46e5' : '#eef2ff', color: (!selectedTable && !selectedTakeawayOrder) ? '#fff' : '#4338ca' }}
+                                    onClick={() => { setSelectedTable(null); setSelectedTakeawayOrder(null); setOrderItems([]); }}
+                                >
+                                    ➕ New Sale
+                                </button>
+                            )}
 
                             {/* Left View Switcher Tabs */}
                             <div className="left-tab-bar">
@@ -2320,6 +2807,9 @@
                                                                     <button className="btn btn-success" onClick={() => handleSettleOrderBill(activeOrderInFocus)}>
                                                                         ✅ Settle Bill & Print Receipt
                                                                     </button>
+                                                                    <button className="btn btn-ghost" onClick={() => setDiscountOrder(activeOrderInFocus)}>
+                                                                        🏷️ Discount
+                                                                    </button>
                                                                     <button className="btn btn-ghost" onClick={() => printReceipt(activeOrderInFocus, { method: paymentMethod }, currency, taxRate)}>
                                                                         🖨️ Print Bill Only
                                                                     </button>
@@ -2531,18 +3021,23 @@
                     {/* ── SETTLED ORDERS HISTORY MODAL ── */}
                     {showZRead && <ZReadModal orders={liveOrders} currency={currency} staffName={currentServer} shopName={(typeof getPosApi === "function" && getPosApi() && getPosApi().getSettings && (getPosApi().getSettings() || {}).restaurant_name) || ""} onClose={() => setShowZRead(false)} />}
 
+                    {discountOrder && <div style={{ position: "relative", zIndex: 10000 }}><DiscountModal order={discountOrder} currency={currency} staffName={currentServer} onClose={() => setDiscountOrder(null)} onDone={() => loadData()} /></div>}
+                    {refundOrder && <div style={{ position: "relative", zIndex: 10000 }}><RefundModal order={refundOrder} currency={currency} staffName={currentServer} onClose={() => setRefundOrder(null)} onDone={() => loadData()} /></div>}
                     {showHistoryModal && (
                         <div className="modal-overlay" onClick={() => setShowHistoryModal(false)}>
                             <div className="modal-card" onClick={e => e.stopPropagation()}>
                                 <div className="modal-header">
-                                    <div className="modal-title">📋 Settled Transactions History</div>
+                                    <div className="modal-title">📋 Today's settled orders</div>
                                     <button className="modal-close" onClick={() => setShowHistoryModal(false)}>✕</button>
                                 </div>
                                 <div className="modal-body">
                                     {(() => {
-                                        const settledOrders = liveOrders.filter(o => ["closed", "paid", "settled", "completed"].includes((o.Status || o.status || "").toLowerCase()));
+                                        const todayStr = new Date().toDateString();
+                                        const settledOrders = liveOrders
+                                            .filter(o => ["closed", "paid", "settled", "completed"].includes((o.Status || o.status || "").toLowerCase()) && o.OrderTime && new Date(o.OrderTime).toDateString() === todayStr)
+                                            .sort((a, b) => new Date(b.OrderTime) - new Date(a.OrderTime));      // newest first
                                         if (settledOrders.length === 0) {
-                                            return <div style={{ textAlign: 'center', padding: '40px', color: '#888' }}>No settled orders recorded yet.</div>;
+                                            return <div style={{ textAlign: 'center', padding: '40px', color: '#888' }}>No settled orders today yet.</div>;
                                         }
 
                                         return (
@@ -2557,7 +3052,7 @@
                                                     </tr>
                                                 </thead>
                                                 <tbody>
-                                                    {settledOrders.slice().reverse().map((o, idx) => (
+                                                    {settledOrders.map((o, idx) => (
                                                         <tr key={idx}>
                                                             <td style={{ fontWeight: 700 }}>{o.OrderID || o.orderId}</td>
                                                             <td>{parseInt(o.TableNumber) === 0 ? (o.CustomerName ? `${o.CustomerName} (Takeaway)` : 'Takeaway') : `Table ${o.TableNumber}`}</td>
@@ -2573,6 +3068,7 @@
                                                                 >
                                                                     🖨️ Receipt
                                                                 </button>
+                                                                <button className="btn btn-ghost" style={{ padding: '4px 8px', fontSize: '11px', width: 'auto', marginLeft: 4, color: '#dc2626' }} onClick={() => setRefundOrder(o)}>↩️ Refund</button>
                                                             </td>
                                                         </tr>
                                                     ))}
