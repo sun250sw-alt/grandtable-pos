@@ -404,7 +404,25 @@ window.POS_GAPI = (() => {
     await _loadSettings();
   }
 
+  // Tabs added in later versions: create them (with headers) in sheets that were built before they existed.
+  const MAIN_EXTRA_TABS = {
+    StockTake: ["TakeID","Batch","Date","Time","ItemID","ItemName","Unit","SystemQty","CountedQty","Diff","Cost","CountedBy","Notes","UpdatedAt"],
+    Wastage  : ["WasteID","Date","Time","ItemID","ItemName","Unit","Qty","Reason","Cost","RecordedBy","Notes","UpdatedAt"],
+  };
+  let _mainExtraDone = false;
+  async function _ensureMainExtra() {
+    if (LAN || _mainExtraDone || !_sheetId) return;
+    _mainExtraDone = true;
+    try {
+      const meta = await gapi.client.sheets.spreadsheets.get({ spreadsheetId: _sheetId, fields: "sheets.properties.title" });
+      const have = (meta.result.sheets || []).map(x => x.properties.title), miss = Object.keys(MAIN_EXTRA_TABS).filter(t => !have.includes(t));
+      if (!miss.length) return;
+      await gapi.client.sheets.spreadsheets.batchUpdate({ spreadsheetId: _sheetId, resource: { requests: miss.map(t => ({ addSheet: { properties: { title: t } } })) } });
+      await gapi.client.sheets.spreadsheets.values.batchUpdate({ spreadsheetId: _sheetId, resource: { valueInputOption: "RAW", data: miss.map(t => ({ range: t + "!A1", values: [MAIN_EXTRA_TABS[t]] })) } });
+    } catch (e) { _mainExtraDone = false; }
+  }
   async function _loadSettings() {
+    _ensureMainExtra();
     try {
       const rows = await getRows("Settings");
       _settings = {};
@@ -418,12 +436,71 @@ window.POS_GAPI = (() => {
 
   function getSettings() { return _settings; }
 
+  // ── Private Finance sheet (online mode) ───────────────────
+  // Petty cash, assets and loans live in their own spreadsheet so drivers (who can edit the main sheet) never see them.
+  const FINANCE_TABS = {
+    PettyCash   : ["EntryID","Date","Time","Type","Category","Amount","Reason","TakenBy","RecordedBy","Edited","OriginalAmount","EditedBy","EditedAt","StockFlag","Notes","UpdatedAt"],
+    Assets      : ["AssetID","Name","Category","PurchaseDate","Cost","ResaleValue","LifeMonths","Supplier","ShareMode","ShareItems","ShareCategories","EarnbackMode","EarnbackMonths","OnCredit","LoanID","VolumeMode","MonthlyEstimate","Status","SoldDate","SoldValue","Notes","UpdatedAt"],
+    Loans       : ["LoanID","Lender","Purpose","Amount","Rate","InterestType","Months","StartDate","PayDay","Instalment","AssetID","Status","Notes","UpdatedAt"],
+    LoanPayments: ["PaymentID","LoanID","No","DueDate","Amount","Principal","Interest","Status","PaidDate","Notes","UpdatedAt"],
+    Purchases   : ["PurchaseID","Date","Supplier","Description","Amount","PaidAmount","PaidDate","Method","DueDate","Status","Items","Notes","UpdatedAt"],
+    Adjustments : ["AdjID","Date","Time","Type","OrderID","Amount","Detail","By","ApprovedBy","Notes","UpdatedAt"],
+    AuditLog    : ["LogID","Time","Who","Action","Detail","UpdatedAt"],
+    PayRates    : ["RateID","StaffName","HourlyRate","Notes","UpdatedAt"],
+    TillAccess  : ["AccessID","StaffName","PinHash","Salt","CanZRead","CanPettyCash","CanRefund","Active","SetAt","Notes","UpdatedAt"],
+    Refunds     : ["RefundID","OrderID","Date","Time","Amount","Tax","Method","Items","Reason","RefundedBy","Restock","Notes","UpdatedAt"],
+  };
+  let _financeId = null, _financePromise = null;
+  async function _ensureFinance() {
+    if (_financeId) return _financeId;
+    if (_financePromise) return _financePromise;
+    _financePromise = (async () => {
+      const key = "pos_finance_" + _sheetId;
+      let id = localStorage.getItem(key);
+      if (!id) { await _loadSettings(); id = _settings.finance_sheet_id || ""; }
+      if (!id) {                                   // look for one this app made earlier
+        try {
+          const f = await gapi.client.drive.files.list({ q: "name contains 'Finance (private)' and mimeType='application/vnd.google-apps.spreadsheet' and trashed=false", fields: "files(id)", pageSize: 1 });
+          id = ((f.result.files || [])[0] || {}).id || "";
+        } catch (e) {}
+      }
+      if (!id) {                                   // first use → create it next to the main sheet
+        let parents;
+        try { const m = await gapi.client.drive.files.get({ fileId: _sheetId, fields: "parents" }); parents = m.result.parents; } catch (e) {}
+        const created = await gapi.client.drive.files.create({
+          resource: { name: ((_settings.restaurant_name || "Restaurant") + " — Finance (private)"), mimeType: "application/vnd.google-apps.spreadsheet", ...(parents && parents.length ? { parents } : {}) },
+          fields: "id",
+        });
+        id = created.result.id;
+        await gapi.client.sheets.spreadsheets.batchUpdate({ spreadsheetId: id, resource: { requests: Object.keys(FINANCE_TABS).map(t => ({ addSheet: { properties: { title: t } } })).concat([{ deleteSheet: { sheetId: 0 } }]) } }).catch(async () => {
+          await gapi.client.sheets.spreadsheets.batchUpdate({ spreadsheetId: id, resource: { requests: Object.keys(FINANCE_TABS).map(t => ({ addSheet: { properties: { title: t } } })) } });
+        });
+        await gapi.client.sheets.spreadsheets.values.batchUpdate({ spreadsheetId: id, resource: { valueInputOption: "RAW", data: Object.entries(FINANCE_TABS).map(([n, h]) => ({ range: n + "!A1", values: [h] })) } });
+      }
+      try {                                        // a Finance sheet made by an older version may be missing newer tabs
+        const meta = await gapi.client.sheets.spreadsheets.get({ spreadsheetId: id, fields: "sheets.properties.title" });
+        const have = (meta.result.sheets || []).map(x => x.properties.title), miss = Object.keys(FINANCE_TABS).filter(t => !have.includes(t));
+        if (miss.length) {
+          await gapi.client.sheets.spreadsheets.batchUpdate({ spreadsheetId: id, resource: { requests: miss.map(t => ({ addSheet: { properties: { title: t } } })) } });
+          await gapi.client.sheets.spreadsheets.values.batchUpdate({ spreadsheetId: id, resource: { valueInputOption: "RAW", data: miss.map(t => ({ range: t + "!A1", values: [FINANCE_TABS[t]] })) } });
+        }
+      } catch (e) {}
+      localStorage.setItem(key, id);
+      if (_settings.finance_sheet_id !== id) { try { await Settings.update({ finance_sheet_id: id }); } catch (e) {} }
+      _financeId = id;
+      return id;
+    })();
+    try { return await _financePromise; } finally { _financePromise = null; }
+  }
+  async function _ssId(sheetName) { return FINANCE_TABS[sheetName] ? await _ensureFinance() : _sheetId; }
+  const _nowTs = () => Math.floor(Date.now() / 1000);
+
   // ── Core Sheets CRUD ──────────────────────────────────────
 
   async function getRows(sheetName) {
     if (LAN) return (await _lan("GET", "/api/sheet/" + encodeURIComponent(sheetName))).data || [];
     const res = await gapi.client.sheets.spreadsheets.values.get({
-      spreadsheetId: _sheetId,
+      spreadsheetId: await _ssId(sheetName),
       range: sheetName,
     });
     const vals = res.result.values || [];
@@ -443,8 +520,10 @@ window.POS_GAPI = (() => {
       for (const values of rows) await _lan("POST", "/api/sheet/" + encodeURIComponent(sheetName) + "/append", { values });
       return;
     }
+    const _hdr = FINANCE_TABS[sheetName] || MAIN_EXTRA_TABS[sheetName];
+    if (_hdr) rows = rows.map(r => { const a = r.slice(); while (a.length < _hdr.length - 1) a.push(""); a[_hdr.length - 1] = _nowTs(); return a; });
     await gapi.client.sheets.spreadsheets.values.append({
-      spreadsheetId   : _sheetId,
+      spreadsheetId   : await _ssId(sheetName),
       range           : sheetName + "!A1",
       valueInputOption: "RAW",
       insertDataOption: "INSERT_ROWS",
@@ -462,7 +541,7 @@ window.POS_GAPI = (() => {
       return r.data;
     }
     const res = await gapi.client.sheets.spreadsheets.values.get({
-      spreadsheetId: _sheetId,
+      spreadsheetId: await _ssId(sheetName),
       range: sheetName,
     });
     const vals    = res.result.values || [];
@@ -477,7 +556,7 @@ window.POS_GAPI = (() => {
         if (headers.indexOf("UpdatedAt") >= 0) obj.UpdatedAt = Math.floor(Date.now() / 1000);
         const newRow = headers.map(h => obj[h] !== undefined ? obj[h] : "");
         await gapi.client.sheets.spreadsheets.values.update({
-          spreadsheetId   : _sheetId,
+          spreadsheetId   : await _ssId(sheetName),
           range           : sheetName + "!A" + (i + 1),
           valueInputOption: "RAW",
           resource        : { values: [newRow] },
@@ -495,20 +574,20 @@ window.POS_GAPI = (() => {
       return { success: true };
     }
     const res = await gapi.client.sheets.spreadsheets.values.get({
-      spreadsheetId: _sheetId,
+      spreadsheetId: await _ssId(sheetName),
       range: sheetName,
     });
     const vals = res.result.values || [];
     for (let i = 1; i < vals.length; i++) {
       if (String(vals[i][colIndex]) === String(matchValue)) {
         const ss = await gapi.client.sheets.spreadsheets.get({
-          spreadsheetId: _sheetId
+          spreadsheetId: await _ssId(sheetName)
         });
         const sheet = ss.result.sheets.find(s => s.properties.title === sheetName);
         if (sheet) {
           const sheetId = sheet.properties.sheetId;
           await gapi.client.sheets.spreadsheets.batchUpdate({
-            spreadsheetId: _sheetId,
+            spreadsheetId: await _ssId(sheetName),
             resource: {
               requests: [
                 {
@@ -531,12 +610,62 @@ window.POS_GAPI = (() => {
     throw new Error("Row not found in " + sheetName + ": " + matchValue);
   }
 
+  // ── Z-Read text file → Drive "Z-Reads" folder ─────────────
+  // LAN: the laptop uploads (and retries while offline). Online: this browser uploads; failures wait in localStorage.
+  const LS_ZQ = "pos_zread_queue";
+  function _zq() { try { return JSON.parse(localStorage.getItem(LS_ZQ) || "[]"); } catch (e) { return []; } }
+  async function _zFolder() {
+    const key = "pos_zfolder_" + _sheetId;
+    let id = localStorage.getItem(key);
+    if (id) return id;
+    const f = await gapi.client.drive.files.list({ q: "name='Z-Reads' and mimeType='application/vnd.google-apps.folder' and trashed=false", fields: "files(id)", pageSize: 1 });
+    id = ((f.result.files || [])[0] || {}).id;
+    if (!id) {
+      let parents; try { const m = await gapi.client.drive.files.get({ fileId: _sheetId, fields: "parents" }); parents = m.result.parents; } catch (e) {}
+      const c = await gapi.client.drive.files.create({ resource: { name: "Z-Reads", mimeType: "application/vnd.google-apps.folder", ...(parents && parents.length ? { parents } : {}) }, fields: "id" });
+      id = c.result.id;
+    }
+    localStorage.setItem(key, id);
+    return id;
+  }
+  async function _zUpload(name, text) {
+    const folder = await _zFolder();
+    const boundary = "zr" + Date.now();
+    const body = "--" + boundary + "\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n" + JSON.stringify({ name, parents: [folder], mimeType: "text/plain" }) +
+      "\r\n--" + boundary + "\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n" + text + "\r\n--" + boundary + "--";
+    const r = await fetch("https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart", {
+      method: "POST", headers: { Authorization: "Bearer " + _accessToken, "Content-Type": "multipart/related; boundary=" + boundary }, body });
+    if (!r.ok) throw new Error("Drive upload failed (" + r.status + ")");
+  }
+  async function uploadZRead(fileName, text) {
+    if (LAN) {
+      try { const r = await _lan("POST", "/api/zread-upload", { fileName, text }); return { saved: !!r.saved, waiting: r.waiting || 0, error: r.error || "" }; }
+      catch (e) { return { saved: false, waiting: 1, error: e.message }; }
+    }
+    const q = _zq(); q.push({ fileName, text }); localStorage.setItem(LS_ZQ, JSON.stringify(q));
+    return flushZReads();
+  }
+  async function flushZReads() {
+    if (LAN) return { saved: true, waiting: 0 };
+    let q = _zq(), err = "";
+    while (q.length) {
+      try { await _zUpload(q[0].fileName, q[0].text); q.shift(); localStorage.setItem(LS_ZQ, JSON.stringify(q)); }
+      catch (e) { err = e.message; break; }
+    }
+    return { saved: !q.length, waiting: q.length, error: err };
+  }
+  async function financeStatus() {
+    if (LAN) { try { const r = await _lan("GET", "/api/finance/status"); return { pending: !!r.pending, waitingZ: r.queuedZReads || 0, error: r.error || "" }; } catch (e) { return { pending: true, waitingZ: 0, error: "Laptop not reachable" }; } }
+    return { pending: false, waitingZ: _zq().length, error: "" };
+  }
+
   // ── Centralized Automatic Recipe-to-Stock Deduction Engine ──
   // Takes stock off when dishes are sold. Unit-aware: a recipe line "200 g flour" takes 0.2 off a stock counted in kg.
   //  1) recipe lines linked to an inventory item (itemId + qty + unit)  -> exact
   //  2) older free-text lines                                           -> matched by name; amount like "150g" is converted
   //  3) dishes with no recipe but a linked stock item (e.g. cola)       -> 1 per sale
-  async function _deductInventoryForItems(orderedItems) {
+  async function _deductInventoryForItems(orderedItems, sign) {
+    sign = sign || 1;                                   // 1 = take off stock (sale), -1 = put back (refund of food not served)
     try {
       const [recipes, inventory, menu] = await Promise.all([getRows("Recipes"), getRows("Inventory"), getRows("MenuItems")]);
       const C = window.POS_COST;
@@ -583,7 +712,7 @@ window.POS_GAPI = (() => {
 
       for (const id of Object.keys(take)) {
         const inv = byId[id];
-        const left = Math.max(0, (parseFloat(inv.Quantity) || 0) - take[id]);
+        const left = Math.max(0, (parseFloat(inv.Quantity) || 0) - sign * take[id]);
         await updateRow("Inventory", 0, id, { Quantity: parseFloat(left.toFixed(3)), LastUpdated: new Date().toISOString() });
       }
       await syncAvailability();
@@ -950,6 +1079,8 @@ window.POS_GAPI = (() => {
 
   return {
     loadLibraries, signIn, silentSignIn, signOut, getSettings,
+    uploadZRead, flushZReads, financeStatus,
+    restockItems: (items) => _deductInventoryForItems(items, -1),
     initUserSheet, setLanUser, getRows, appendRow, updateRow, deleteRow, uid, syncAvailability,
     Orders, Menu, Tables, Inventory, Staff, Drivers,
     Deliveries, Recipes, Team, Settings, Analytics, poll, getSheetId, getAccessToken, getSession
