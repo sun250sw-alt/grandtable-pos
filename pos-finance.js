@@ -96,12 +96,25 @@ window.POS_FIN = (() => {
     });
     return mode === "none" ? new Set() : names;
   }
-  function unitsSold(orders, names, fromMs, toMs) {
+  /** How much of the equipment cost each dish carries, as a multiple of the average: price ÷ average sold price (1 = average).
+   *  basis "equal" → every dish 1. Sales-weighted over the last 90 days, so the total recovered still equals what is needed. */
+  function shareFactors(names, menu, orders, basis) {
+    const f = {}; if (basis === "equal") { names.forEach((n) => (f[n] = 1)); return f; }
+    const price = {}; menu.forEach((m) => { price[String(m.Name || "").toLowerCase()] = num(m.Price); });
+    const from = Date.now() - 90 * 864e5; let su = 0, sq = 0;
+    (orders || []).forEach((o) => { if (!live(o)) return; const t = new Date(o.OrderTime).getTime(); if (!(t >= from)) return;
+      itemsOf(o).forEach((it) => { const nm = String(it.name || it.Name || "").toLowerCase(); if (!it || it.isDeal || !names.has(nm)) return; const q = parseInt(it.qty || it.quantity, 10) || 1; su += q * (price[nm] || 0); sq += q; }); });
+    let avg = sq > 0 ? su / sq : 0;
+    if (!(avg > 0)) { const ps = [...names].map((n) => price[n] || 0).filter((x) => x > 0); avg = ps.length ? ps.reduce((a, b) => a + b, 0) / ps.length : 0; }
+    names.forEach((n) => { f[n] = avg > 0 && price[n] > 0 ? price[n] / avg : 1; });
+    return f;
+  }
+  function unitsSold(orders, names, fromMs, toMs, factors) {
     let n = 0;
     orders.forEach((o) => {
       if (!live(o)) return; const t = new Date(o.OrderTime).getTime();
       if (!isFinite(t) || t < fromMs || t >= toMs) return;
-      itemsOf(o).forEach((it) => { if (it && !it.isDeal && names.has(String(it.name || it.Name || "").toLowerCase())) n += parseInt(it.qty || it.quantity, 10) || 1; });
+      itemsOf(o).forEach((it) => { if (it && !it.isDeal && names.has(String(it.name || it.Name || "").toLowerCase())) n += (parseInt(it.qty || it.quantity, 10) || 1) * (factors ? (factors[String(it.name || it.Name || "").toLowerCase()] || 1) : 1); });
     });
     return n;
   }
@@ -132,9 +145,10 @@ window.POS_FIN = (() => {
     const perUnit = plan > 0 ? needed / plan : 0;
     const from = (parse(asset.PurchaseDate) || new Date()).getTime();
     const units = ctx.orders ? unitsSold(ctx.orders, names, from, Date.now() + 1) : 0;
-    const earned = Math.min(totalToRecover, units * perUnit);
+    const wunits = ctx.orders && ctx.factors ? unitsSold(ctx.orders, names, from, Date.now() + 1, ctx.factors) : units;   // price-weighted
+    const earned = Math.min(totalToRecover, wunits * perUnit);
     const toDate = Math.min(totalToRecover, needed * Math.min(elapsed, target));
-    const actualMonthly = elapsed > 0.1 ? units * perUnit / elapsed : 0;
+    const actualMonthly = elapsed > 0.1 ? wunits * perUnit / elapsed : 0;
     const remaining = Math.max(0, totalToRecover - earned);
     const monthsLeft = remaining <= 0 ? 0 : actualMonthly > 0 ? remaining / actualMonthly : null;
     let status = "ontrack";
@@ -148,6 +162,19 @@ window.POS_FIN = (() => {
   }
   /** Everything money-related that behaves like a running cost, in the same shape as the Expenses rows,
    *  so the Dashboard profit and the Running Costs page can treat them all the same way. */
+  /** Running costs that are NOT equipment, as an average per month: recurring Expenses (rent, wages, power…), wages entered as
+   *  one-offs, and petty-cash pay-outs except stock buying (that is already in the dish's ingredient cost). */
+  function overheadMonthly(manual, petty, date) {
+    date = date || today(); const from3 = addMonths(date, -3); let tot = 0, pet = 0;
+    (manual || []).forEach((e) => {
+      const a = num(e.Amount), f = String(e.Frequency || "monthly").toLowerCase(), st = String(e.StartDate || "").slice(0, 10), en = String(e.EndDate || "").slice(0, 10);
+      if (f === "once") { if (String(e.Category) === "Wages" && st >= from3 && st <= date) tot += a / 3; return; }
+      if ((st && st > date) || (en && en < date)) return;
+      tot += f === "daily" ? a * 30 : f === "weekly" ? a * 52 / 12 : a;
+    });
+    (petty || []).forEach((e) => { const d = String(e.Date || "").slice(0, 10); if (e.Type === "in" || !(num(e.Amount) > 0) || d < from3 || d > date || /^stock/i.test(String(e.Category || ""))) return; pet += num(e.Amount); });
+    return { recurring: tot, petty: pet / 3, total: tot + pet / 3 };
+  }
   function asExpenseRows(petty, payments, assets, date) {
     date = date || today(); const out = [];
     (petty || []).forEach((e) => { if (e.Type !== "in" && num(e.Amount) > 0) out.push({ ExpenseID: e.EntryID, Name: e.Reason || e.Category, Category: "Petty cash — " + (e.Category || "other"), Amount: num(e.Amount), Frequency: "once", StartDate: e.Date, _kind: "till" }); });
@@ -191,5 +218,5 @@ window.POS_FIN = (() => {
   const roundTo = (n, step) => Math.round(n / step) * step;
 
   return { num, r2, ymd, parse, today, addMonths, monthsBetween, monthKey, floatOn, floatSince, corrections, floatNow, loanPlan, loanScheduleRows, loanStatus,
-    itemsOf, live, shareSet, unitsSold, avgMonthly, assetCalc, asExpenseRows, audit, sha256, newSalt, hashPin, findAccess, roundTo };
+    itemsOf, live, shareSet, shareFactors, overheadMonthly, unitsSold, avgMonthly, assetCalc, asExpenseRows, audit, sha256, newSalt, hashPin, findAccess, roundTo };
 })();
