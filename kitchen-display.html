@@ -268,6 +268,7 @@
             createdAt: row.OrderTime ? new Date(row.OrderTime).getTime() : Date.now(),
             items    : items.map((it, i) => ({
                 id     : i,
+                sibling: items.filter(function(o){ return (o.name||o.Name) === (it.name||it.Name); }).length > 1,
                 name   : it.name || it.Name || "Item",
                 qty    : it.qty  || it.quantity || 1,
                 chef   : it.chef || "",
@@ -352,7 +353,7 @@
                                     <div className="item-qty">{item.qty}</div>
                                     <div>
                                         <div className="item-name">{item.name}</div>
-                                        {item.extras && <div className="item-note" style={{ color: "#c4b5fd", fontWeight: 800 }}>➕ EXTRA: {item.extras}</div>}
+                                        {item.extras ? <div className="item-note" style={{ color: "#fff", background: "#6d28d9", borderRadius: 6, padding: "3px 8px", fontWeight: 800, display: "inline-block" }}>➕ EXTRAS{item.qty > 1 ? " (on each of " + item.qty + ")" : ""}: {item.extras}</div> : (item.sibling ? <div className="item-note" style={{ color: "#fff", background: "#475569", borderRadius: 6, padding: "3px 8px", fontWeight: 800, display: "inline-block" }}>PLAIN — no extras{item.qty > 1 ? " (" + item.qty + ")" : ""}</div> : null)}
                                         {item.note && <div className="item-note">⚠️ {item.note}</div>}
                                     </div>
                                 </div>
