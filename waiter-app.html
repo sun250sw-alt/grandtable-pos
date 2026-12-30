@@ -152,6 +152,7 @@
         .nob-list { display: flex; gap: 8px; overflow-x: auto; flex: 1; }
         .nob-chip { border: none; background: #fff; color: #b91c1c; font-weight: 800; font-size: 14px; padding: 8px 14px; border-radius: 10px; cursor: pointer; white-space: nowrap; }
         @keyframes nobPulse { 0%,100% { background: #dc2626; } 50% { background: #f97316; } }
+        .pin-input { -webkit-text-security: disc; text-security: disc; }
         .mgr-tile { border: none; border-radius: 14px; padding: 18px 10px; font-size: 17px; font-weight: 800; cursor: pointer; display: flex; flex-direction: column; gap: 4px; align-items: center; box-shadow: 0 2px 8px rgba(0,0,0,0.12); }
         .mgr-tile small { font-size: 11px; font-weight: 600; opacity: .8; }
         .new-sale-btn {
@@ -907,7 +908,7 @@
                                     <select value={reason} onChange={e => setReason(e.target.value)} style={inp}>{REFUND_REASONS.map(r => <option key={r}>{r}</option>)}</select>
                                     <input value={note} onChange={e => setNote(e.target.value)} placeholder={reason === "Other" ? "Write the reason" : "Note (optional)"} style={inp} />
                                     <label style={{ display: "flex", gap: 8, alignItems: "flex-start", fontSize: 13, marginBottom: 10 }}><input type="checkbox" checked={restock} onChange={e => setRestock(e.target.checked)} style={{ marginTop: 3 }} /><span>Put the ingredients back in stock <span style={{ color: "#9ca3af" }}>(tick only if the food was not made or served — leave off if it was wasted)</span></span></label>
-                                    <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
+                                    <input type="text" inputMode="numeric" autoComplete="off" autoCorrect="off" spellCheck={false} name="pin-field" className="pin-input" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
                                     {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{msg}</div>}
                                     <button className="btn btn-primary" style={{ width: "100%", background: "#dc2626" }} disabled={busy || !pin} onClick={submit}>{busy ? "Saving…" : "Refund " + f(amount)}</button>
                                 </>)}
@@ -951,7 +952,7 @@
                         <input type="number" min="0" value={val} onChange={e => setVal(e.target.value)} placeholder={kind === "pct" ? "Percent, e.g. 10" : "Amount"} style={inp} />
                         <input value={why} onChange={e => setWhy(e.target.value)} placeholder="Why? (e.g. regular customer, complaint)" style={inp} />
                         {disc > 0 && <div style={{ background: "#ecfdf5", borderRadius: 8, padding: 8, marginBottom: 8, fontSize: 14 }}>Discount <b>{f(disc)}</b> → customer pays <b>{f(total - disc)}</b></div>}
-                        <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
+                        <input type="text" inputMode="numeric" autoComplete="off" autoCorrect="off" spellCheck={false} name="pin-field" className="pin-input" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && submit()} placeholder="Manager or till-access PIN" style={inp} />
                         {msg && <div style={{ color: "#b91c1c", fontWeight: 700, fontSize: 13, marginBottom: 8 }}>{msg}</div>}
                         <button className="btn btn-primary" style={{ width: "100%" }} disabled={busy || !pin} onClick={submit}>{busy ? "Saving…" : "Apply discount"}</button>
                     </div>
@@ -1047,7 +1048,7 @@
                     <div style={{ fontSize: 34 }}>👔</div>
                     <div style={{ fontWeight: 800, margin: "6px 0" }}>Manager area</div>
                     <div style={{ fontSize: 13, color: "#6b7280", marginBottom: 10 }}>Enter your manager / till-access PIN.</div>
-                    <input type="password" inputMode="numeric" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && unlock()} placeholder="PIN" style={{ width: "70%", padding: 10, border: "1.5px solid #e5e7eb", borderRadius: 8, textAlign: "center" }} />
+                    <input type="text" inputMode="numeric" autoComplete="off" autoCorrect="off" spellCheck={false} name="pin-field" className="pin-input" value={pin} onChange={e => setPin(e.target.value)} onKeyDown={e => e.key === "Enter" && unlock()} placeholder="PIN" style={{ width: "70%", padding: 10, border: "1.5px solid #e5e7eb", borderRadius: 8, textAlign: "center" }} />
                     <div><button className="btn btn-primary" style={{ width: "70%", marginTop: 10 }} disabled={busy || !pin} onClick={unlock}>Unlock</button></div>
                     {msg && <div style={{ fontSize: 13, color: "#b91c1c", marginTop: 8 }}>{msg}</div>}
                 </div>);
@@ -1590,17 +1591,28 @@
             // dishes with extras open a pop-up first; everything else goes straight in
             const [extrasFor, setExtrasFor] = React.useState(null);
             const [extrasPick, setExtrasPick] = React.useState([]);
+            const [extrasQty, setExtrasQty] = React.useState(1);
             const addToOrder = (item) => {
-                if (item.extras && item.extras.length) { setExtrasFor(item); setExtrasPick([]); return; }
+                if (item.extras && item.extras.length) { setExtrasFor(item); setExtrasPick([]); setExtrasQty(1); return; }
                 addLine(item, []);
             };
-            const addLine = (item, extras) => {
+            const addLine = (item, extras, n) => {
+                n = n || 1;
                 const lineKey = item.id + "~" + window.POS_EXTRAS.key(extras);
                 const unit = item.price + window.POS_EXTRAS.total(extras);
+                const opts = item.extraOptions || item.extras;      // the dish's extras menu, kept so a plain line can be customised later
                 setOrderItems(prev => {
-                    if (prev.find(oi => (oi.lineKey || oi.id) === lineKey)) return prev.map(oi => (oi.lineKey || oi.id) === lineKey ? { ...oi, quantity: oi.quantity + 1 } : oi);
-                    return [...prev, { ...item, lineKey, basePrice: item.price, extras, price: unit, quantity: 1 }];
+                    if (prev.find(oi => (oi.lineKey || oi.id) === lineKey)) return prev.map(oi => (oi.lineKey || oi.id) === lineKey ? { ...oi, quantity: oi.quantity + n } : oi);
+                    return [...prev, { ...item, lineKey, basePrice: item.price, extraOptions: opts, extras, price: unit, quantity: n }];
                 });
+            };
+            // take ONE unit out of a line and give it its own extras (e.g. 2 coffees, only one with an extra shot)
+            const customiseOne = (item) => {
+                if (!item.extraOptions || !item.extraOptions.length) return;
+                updateQuantity(item.lineKey || item.id, -1);
+                setExtrasQty(1);
+                setExtrasFor({ ...item, extras: item.extraOptions, price: item.basePrice != null ? item.basePrice : item.price });
+                setExtrasPick([]);
             };
 
             const updateQuantity = (lineKey, delta) => {
@@ -1887,7 +1899,7 @@
             };
 
             // ── COLLECT BYPASS PREP ITEM ──
-            const handleCollectBypassedItem = async (orderId, itemName) => {
+            const handleCollectBypassedItem = async (orderId, itemName, itemIdx) => {
                 const api = getPosApi();
                 if (!api) return;
 
@@ -1905,8 +1917,8 @@
                             itemsArray = typeof raw === "string" ? JSON.parse(raw) : raw; 
                         } catch(e){}
                         
-                        itemsArray = itemsArray.map(it => {
-                            if ((it.name || it.Name) === itemName) {
+                        itemsArray = itemsArray.map((it, ii) => {
+                            if ((it.name || it.Name) === itemName && (itemIdx === undefined || ii === itemIdx)) {
                                 it.status = "ready";
                                 it.chef = currentServer + " (Staff)";
                             }
@@ -2473,10 +2485,19 @@
                                                     <button style={{ ...sb, background: "#7c3aed", color: "#fff" }} onClick={() => setExtrasPick([...extrasPick, x])}>+</button>
                                                 </div>);
                                         })}
-                                        <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, margin: "12px 2px" }}><span>Price</span><span>{currency} {(extrasFor.price + window.POS_EXTRAS.total(extrasPick)).toFixed(2)}</span></div>
+                                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "12px 2px 4px", fontWeight: 800 }}>
+                                            <span>How many with this choice?</span>
+                                            <span style={{ display: "flex", alignItems: "center", gap: 12 }}>
+                                                <button style={{ width: 38, height: 38, borderRadius: "50%", border: "none", fontSize: 22, fontWeight: 800, background: "#e2e8f0" }} onClick={() => setExtrasQty(Math.max(1, extrasQty - 1))}>−</button>
+                                                <span style={{ fontSize: 22, minWidth: 24, textAlign: "center" }}>{extrasQty}</span>
+                                                <button style={{ width: 38, height: 38, borderRadius: "50%", border: "none", fontSize: 22, fontWeight: 800, background: "#7c3aed", color: "#fff" }} onClick={() => setExtrasQty(extrasQty + 1)}>+</button>
+                                            </span>
+                                        </div>
+                                        <div style={{ fontSize: 12, color: "#64748b", margin: "0 2px" }}>Need a different choice for another one? Add this, then tap the dish again.</div>
+                                        <div style={{ display: "flex", justifyContent: "space-between", fontWeight: 800, margin: "10px 2px" }}><span>Price (each)</span><span>{currency} {(extrasFor.price + window.POS_EXTRAS.total(extrasPick)).toFixed(2)}</span></div>
                                         <div style={{ display: "flex", gap: "8px" }}>
-                                            <button className="btn" style={{ flex: 1, background: "#f1f5f9", color: "#334155" }} onClick={() => { addLine(extrasFor, []); setExtrasFor(null); }}>No extras</button>
-                                            <button className="btn" style={{ flex: 2, background: "#7c3aed", color: "#fff" }} onClick={() => { addLine(extrasFor, extrasPick); setExtrasFor(null); }}>Add to order</button>
+                                            <button className="btn" style={{ flex: 1, background: "#f1f5f9", color: "#334155" }} onClick={() => { addLine(extrasFor, [], extrasQty); setExtrasFor(null); }}>No extras{extrasQty > 1 ? " ×" + extrasQty : ""}</button>
+                                            <button className="btn" style={{ flex: 2, background: "#7c3aed", color: "#fff" }} onClick={() => { addLine(extrasFor, extrasPick, extrasQty); setExtrasFor(null); }}>Add {extrasQty > 1 ? extrasQty + " " : ""}to order</button>
                                         </div>
                                     </div>
                                 </div>
@@ -2606,7 +2627,7 @@
                                                                         <button 
                                                                             className="btn btn-primary" 
                                                                             style={{ padding: '3px 8px', fontSize: '10px', width: 'auto', marginTop: '2px' }} 
-                                                                            onClick={() => handleCollectBypassedItem(activeOrderInFocus.OrderID, item.name || item.Name)}
+                                                                            onClick={() => handleCollectBypassedItem(activeOrderInFocus.OrderID, item.name || item.Name, idx)}
                                                                         >
                                                                             📥 Collect
                                                                         </button>
@@ -2661,7 +2682,7 @@
                                                             {orderItems.map(item => (
                                                                 <div key={item.lineKey || item.id} className="order-item-row" style={{ background: 'white' }}>
                                                                     <div>
-                                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 && <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div>}
+                                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 ? <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div> : (item.extraOptions && item.extraOptions.length > 0 && <div style={{ fontSize: "11px", color: "#64748b", fontWeight: 700 }}>No extras</div>)}{item.extraOptions && item.extraOptions.length > 0 && item.quantity >= 1 && <button onClick={() => customiseOne(item)} style={{ marginTop: 3, border: "1px solid #c4b5fd", background: "#f5f3ff", color: "#6d28d9", borderRadius: 8, fontSize: 11, fontWeight: 700, padding: "2px 8px", cursor: "pointer" }}>✏️ Change extras for 1</button>}
                                                                         <div className="oir-price">{currency} {item.price.toFixed(2)} × {item.quantity} = {currency} {(item.price * item.quantity).toFixed(2)}</div>
                                                                     </div>
                                                                     <div className="oir-controls">
@@ -2849,7 +2870,7 @@
                                             {orderItems.map(item => (
                                                 <div key={item.lineKey || item.id} className="order-item-row">
                                                     <div>
-                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 && <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div>}
+                                                        <div className="oir-name">{item.name}</div>{item.extras && item.extras.length > 0 ? <div style={{ fontSize: "11px", color: "#7c3aed", fontWeight: 700 }}>{window.POS_EXTRAS.text(item, currency)}</div> : (item.extraOptions && item.extraOptions.length > 0 && <div style={{ fontSize: "11px", color: "#64748b", fontWeight: 700 }}>No extras</div>)}{item.extraOptions && item.extraOptions.length > 0 && item.quantity >= 1 && <button onClick={() => customiseOne(item)} style={{ marginTop: 3, border: "1px solid #c4b5fd", background: "#f5f3ff", color: "#6d28d9", borderRadius: 8, fontSize: 11, fontWeight: 700, padding: "2px 8px", cursor: "pointer" }}>✏️ Change extras for 1</button>}
                                                         <div className="oir-price">{currency} {item.price.toFixed(2)} × {item.quantity} = {currency} {(item.price * item.quantity).toFixed(2)}</div>
                                                     </div>
                                                     <div className="oir-controls">
